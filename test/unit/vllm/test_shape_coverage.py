@@ -21,9 +21,12 @@ Three checks:
 
     pytest test/unit/vllm/test_shape_coverage.py
 
-CPU only. It does not cover the speculative verify shape of the DSpark branch, which this
-branch does not have; the spec case here is the Eagle-style ``1 + k`` query that the
-runner's context picker already handles.
+CPU only. Decode keys use the compile width ``_decode_token_threshold()`` (1, or ``1 + k``
+with spec decode), not each step's own query width. In a spec config the runner also warms a
+separate non-spec decode graph (width 1) for steps where it strips the drafts; that graph is
+not modelled here, so spec coverage is checked only for the ``1 + k`` verify width. The
+speculative verify shape of the DSpark branch, which this branch does not have, is not
+covered. The real-scheduler traces run without spec decode.
 """
 
 import types
@@ -379,7 +382,7 @@ def model_dir(tmp_path):
 _hash_ready = False
 
 
-def make_request(rid, prefix_id, prefix_len, prompt_len, max_tokens):
+def make_request(rid, prefix_id, prefix_len, prompt_len, max_tokens, own_key=None):
     """A prompt of prefix_len tokens shared by every request with this prefix_id, then
     tokens only this request has."""
     from vllm.sampling_params import SamplingParams
@@ -391,7 +394,8 @@ def make_request(rid, prefix_id, prefix_len, prompt_len, max_tokens):
     if not _hash_ready:
         init_none_hash(sha256)
         _hash_ready = True
-    own = (sum(map(ord, rid)) % 500) + 400
+    # Two requests with the same own_key have the same prompt (a repeat).
+    own = (sum(map(ord, own_key or rid)) % 500) + 400
     prefix_len = min(prefix_len, prompt_len)
     tokens = [prefix_id + 1] * prefix_len + [own] * (prompt_len - prefix_len)
     params = SamplingParams(ignore_eos=True, max_tokens=max_tokens)
@@ -422,7 +426,7 @@ class Clock:
 
 def run_trace(scheduler, clients, setup, max_steps=200_000):
     """Drive the scheduler with `clients` closed-loop clients, each with its own list of
-    (prefix_id, prefix_len, prompt_len, max_tokens) requests. Returns the observed keys
+    (prefix_id, prefix_len, prompt_len, max_tokens[, own_key]) requests. Returns the observed keys
     (key -> first output's state), step counts and the interleave count."""
     from vllm.v1.outputs import ModelRunnerOutput
 
@@ -431,17 +435,20 @@ def run_trace(scheduler, clients, setup, max_steps=200_000):
     live = {}  # client -> request id
     counter = 0
     seen = {}
-    stats = dict(prefill=0, decode=0, interleaved=0, finished=0, max_batch=0)
+    stats = dict(
+        prefill=0, decode=0, interleaved=0, finished=0, max_batch=0, repeat_tail=0
+    )
+    first_step_done = set()
 
     def submit(client):
         nonlocal counter
         if not queues[client]:
             return
-        prefix_id, prefix_len, prompt_len, max_tokens = queues[client].pop(0)
+        prefix_id, prefix_len, prompt_len, max_tokens, *own = queues[client].pop(0)
         rid = f"c{client}-{counter}"
         counter += 1
         scheduler.add_request(
-            make_request(rid, prefix_id, prefix_len, prompt_len, max_tokens)
+            make_request(rid, prefix_id, prefix_len, prompt_len, max_tokens, *own)
         )
         live[client] = rid
 
@@ -474,6 +481,17 @@ def run_trace(scheduler, clients, setup, max_steps=200_000):
         for rid in req_ids:
             req = scheduler.requests[rid]
             reaches_end = pre[rid] + out.num_scheduled_tokens[rid] >= req.num_prompt_tokens
+            if (
+                rid not in first_step_done
+                and pre[rid] > 0
+                and reaches_end
+                and out.num_scheduled_tokens[rid] <= BLOCK
+            ):
+                # A request whose first step starts from cached blocks and ends the
+                # prompt within one block: the full-prompt repeat (the scheduler always
+                # recomputes the last block).
+                stats["repeat_tail"] += 1
+            first_step_done.add(rid)
             sampled.append([7] if reaches_end else [])
         mro = ModelRunnerOutput(
             req_ids=req_ids,
@@ -498,7 +516,7 @@ LENGTHS = [2048, 2100, 5000, 32768, 65520, 65536, 100000, 131072, 200000]
 
 def agentx_trace(concurrency, seed):
     """Per client: a 2K turn, then longer turns that share a growing prefix with the last
-    one (prefix hits), a repeat of the identical prompt (full hit, one-token tail), and
+    one (prefix hits), a repeat of the identical prompt (all but the last block cached), and
     decode lengths that cross the context edge for the prompts near 65,536."""
     clients = []
     for c in range(concurrency):
@@ -509,8 +527,9 @@ def agentx_trace(concurrency, seed):
             [
                 (pid, 0, 2048, 200),
                 (pid, min(a, 2048 * 8), a, 40 if a >= 65000 else 300),
-                (pid, min(a, b), b, 40 if b >= 65000 else 300),
-                (pid, b, b, 100),  # the same prompt again: all but the last token cached
+                (pid, min(a, b), b, 40 if b >= 65000 else 300, f"own{c}"),
+                # The same prompt again (same own_key): all but the last block cached.
+                (pid, min(a, b), b, 100, f"own{c}"),
             ]
         )
     # Client 0 also sends a prompt 6 tokens short of the 65,536 edge with 40 output tokens
@@ -533,6 +552,9 @@ def test_agentx_like_trace_maps_to_compiled_graphs(model_dir, concurrency, name)
     missing = {k: v for k, v in seen.items() if k not in compiled}
     assert not missing, f"graphs not warmed: {missing}"
     assert stats["finished"] == 4 * concurrency + 3
+    # The repeated prompts hit the prefix cache up to the last block, so the trace has
+    # first steps of at most one block that start from a cache hit.
+    assert stats["repeat_tail"] > 0, "no full-prompt repeat reached a short cached tail"
     assert {k.kind for k in seen} == {"prefill", "decode"}
     # The trace reached the decode context edge and, from c8 up, the big batch buckets.
     assert {k.ctx for k in seen if k.kind == "decode"} == {65536, 262144}
