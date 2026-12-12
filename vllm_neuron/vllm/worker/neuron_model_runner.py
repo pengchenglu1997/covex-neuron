@@ -97,6 +97,7 @@ from vllm_neuron.vllm.sample.rejection_sampler import RejectionSampler
 from vllm_neuron.vllm.spec_decode.dflash import DFlashProposer
 from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer, spec_context_gate
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
+from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
@@ -7840,6 +7841,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # If spec decode enabled, log acceptance stats and propose draft tokens.
         # aux_hidden_states is None when eagle3 is not active.
         if self.is_spec_decode and aux_hidden_states is not None:
+            self._note_spec_stats(
+                scheduler_output, sampler_output, raw_sampled_token_ids
+            )
             max_position = positions.max().item() if positions.numel() > 0 else 0
             num_spec_tokens = self.drafter.num_speculative_tokens
             # Stop proposing early enough that the scheduler never trims
@@ -10565,6 +10569,52 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             sampler_output.sampled_token_ids = output_token_ids
 
         return sampler_output
+
+    def _note_spec_stats(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampler_output: SamplerOutput,
+        raw_sampled_token_ids: torch.Tensor | None,
+    ) -> None:
+        """Record this step's decode rows and accept lengths (VLLM_NEURON_SPEC_STATS_EVERY).
+
+        Diagnostic only: it copies the rejection sampler's output to the host. A
+        failure here is logged once and turns the statistics off; it never stops
+        a step. With the option at 0 (the default) it returns before touching anything.
+        """
+        if envs.VLLM_NEURON_SPEC_STATS_EVERY <= 0:
+            return
+        try:
+            stats = getattr(self, "_spec_stats", None)
+            if stats is None:
+                stats = self._spec_stats = SpecStepStats(
+                    self.drafter.num_speculative_tokens
+                )
+            drafts = scheduler_output.scheduled_spec_decode_tokens
+            # Decode rows by the runner's own test (input_batch.num_computed_tokens_cpu,
+            # set before this step), so the last prefill chunk is not counted as decode.
+            rows = sorted(
+                (self.input_batch.req_id_to_index[r], r)
+                for r in scheduler_output.num_scheduled_tokens
+                if self._is_decode_row(self.input_batch.req_id_to_index[r])
+            )
+            lens = [len(drafts.get(r) or ()) for _, r in rows]
+            emitted = None
+            if any(lens):
+                sampled = raw_sampled_token_ids
+                if sampled is None:
+                    sampled = sampler_output.sampled_token_ids
+                if isinstance(sampled, torch.Tensor):
+                    sampled = self._parse_rejection_sampling_output(
+                        sampled.reshape(sampled.shape[0], -1),
+                        self.input_batch.vocab_size,
+                    )
+                emitted = [sampled[i] for i, _ in rows]
+            stats.record_step(lens, emitted)
+            stats.log_every(envs.VLLM_NEURON_SPEC_STATS_EVERY)
+        except Exception:
+            logger.warning("speculation statistics turned off", exc_info=True)
+            os.environ["VLLM_NEURON_SPEC_STATS_EVERY"] = "0"
 
     def _parse_rejection_sampling_output(
         self,

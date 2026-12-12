@@ -156,6 +156,7 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive; only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
+| `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |
 
 ## Compatibility Matrix
 

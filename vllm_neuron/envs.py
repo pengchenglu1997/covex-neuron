@@ -116,6 +116,10 @@ if TYPE_CHECKING:
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
     VLLM_NEURON_SPEC_MAX_CONTEXT: int = 0
+    # Log speculation statistics (rows not speculated, accept-length histogram)
+    # every N spec-decode steps; 0 = off. Reads the sampler output on the host
+    # every step while on: for diagnosis, not for timed runs.
+    VLLM_NEURON_SPEC_STATS_EVERY: int = 0
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -341,6 +345,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
+    ),
+    "VLLM_NEURON_SPEC_STATS_EVERY": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_STATS_EVERY", "0")
     ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (

@@ -13,6 +13,7 @@ ring that it fills step by step. Small random weights, one TP rank, FP32.
 import contextlib
 import types
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -424,12 +425,22 @@ def _proposer(m, slots, monkeypatch):
     return p
 
 
-def test_speculative_greedy_equals_plain_greedy(tmp_path, monkeypatch):
-    """Spec decoding through DSparkProposer and ``rejection_sampler`` emits the plain
-    greedy sequence. The toy target predicts the token the reference drafter puts
-    first, so with correct context, anchors and positions the first draft of every
-    step is accepted; one wrong offset would make it miss."""
+def _spec_vs_plain(
+    tmp_path, monkeypatch, force_accept=None, corrupt=False, bypass_verifier=False
+):
+    """Run speculative decoding of three requests (one ring slot each, so the batch is
+    at max_num_seqs) against the plain greedy sequences.
+
+    ``force_accept=a`` replaces the drafter's drafts with oracle drafts: the target's
+    own next ``a`` tokens, then a wrong one, so every step must accept exactly ``a``
+    drafts. ``corrupt`` shifts every draft token by one. ``bypass_verifier`` accepts
+    the drafts without comparing them with the target (a broken verifier).
+
+    Returns ``(seqs, greedy, accept_lens, stats)``: the decoded and the plain
+    sequences per request, the accept length of every row of every step, and the
+    :class:`SpecStepStats` the run recorded."""
     from vllm_neuron.nn.rejection_sampler import rejection_sampler
+    from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 
     window, new_tokens = 8, 22
     ck, target = _checkpoint(11), _target(11)
@@ -460,6 +471,16 @@ def test_speculative_greedy_equals_plain_greedy(tmp_path, monkeypatch):
             seq.append(target_next(seq))
         greedy[rid] = seq
 
+    def oracle_draft(seq, accept):
+        """The target's next ``accept`` tokens after ``seq``, then wrong tokens."""
+        cur, out = list(seq), []
+        for _ in range(accept):
+            out.append(target_next(cur))
+            cur.append(out[-1])
+        wrong = (target_next(cur) + 1) % V  # never the target's token at that position
+        return out + [wrong] * (K - accept)
+
+    accept_lens, stats = [], SpecStepStats(K)
     rids = list(prompts)
     n = len(rids)
     seqs = {r: list(prompts[r]) for r in rids}
@@ -490,6 +511,13 @@ def test_speculative_greedy_equals_plain_greedy(tmp_path, monkeypatch):
             else torch.full((n,), K, dtype=torch.int32),
             req_ids=order,
         )
+        if force_accept is not None or corrupt:
+            drafts = drafts.clone()
+            for b, r in enumerate(order):
+                if force_accept is not None:
+                    drafts[b] = torch.tensor(oracle_draft(seqs[r], force_accept))
+                else:
+                    drafts[b] = (drafts[b] + 1) % V
         # Verify: each request's block [anchor, drafts] through the target.
         outs = []
         for b, r in enumerate(order):
@@ -502,19 +530,181 @@ def test_speculative_greedy_equals_plain_greedy(tmp_path, monkeypatch):
             cu_num_draft_tokens=torch.arange(1, n + 1) * K,
             max_spec_len=K,
         )
-        accepted = rejection_sampler(meta, torch.tensor(outs, dtype=torch.int32))
+        if bypass_verifier:  # every draft taken as right, then the last target output
+            accepted = torch.tensor(
+                [
+                    drafts[b].tolist() + [outs[b * (K + 1) + K]]
+                    for b in range(n)
+                ],
+                dtype=torch.int32,
+            )
+        else:
+            accepted = rejection_sampler(meta, torch.tensor(outs, dtype=torch.int32))
+        step_emitted = []
         for b, r in enumerate(order):
             raw[r] = accepted[b].tolist()
             emitted = [t for t in raw[r] if t != -1]
-            assert len(emitted) >= 2, (
-                f"first draft rejected for {r} at step {step}: {raw[r]}"
-            )
+            if force_accept is not None:
+                assert len(emitted) == force_accept + 1, (
+                    f"forced accept length {force_accept}, got {len(emitted) - 1} "
+                    f"for {r} at step {step}: {raw[r]}"
+                )
+            elif not (corrupt or bypass_verifier):
+                assert len(emitted) >= 2, (
+                    f"first draft rejected for {r} at step {step}: {raw[r]}"
+                )
             seqs[r] += emitted
+            accept_lens.append(len(emitted) - 1)
+            step_emitted.append(emitted)
+        stats.record_step([K] * n, step_emitted)
         step += 1
-    for r in rids:
-        assert seqs[r][: len(greedy[r])] == greedy[r]
     p.release_requests(rids)
     assert sorted(p._free_slots) == [0, 1, 2]
+    return seqs, greedy, accept_lens, stats
+
+
+def _assert_matches_plain(seqs, greedy):
+    for r, want in greedy.items():
+        assert seqs[r][: len(want)] == want, f"request {r} differs from plain greedy"
+
+
+def test_speculative_greedy_equals_plain_greedy(tmp_path, monkeypatch):
+    """Spec decoding through DSparkProposer and ``rejection_sampler`` emits the plain
+    greedy sequence. The toy target predicts the token the reference drafter puts
+    first, so with correct context, anchors and positions the first draft of every
+    step is accepted; one wrong offset would make it miss."""
+    seqs, greedy, accept_lens, _ = _spec_vs_plain(tmp_path, monkeypatch)
+    _assert_matches_plain(seqs, greedy)
+    assert min(accept_lens) >= 1
+
+
+@pytest.mark.parametrize("accept", range(K + 1))
+def test_oracle_drafts_force_every_accept_length(tmp_path, monkeypatch, accept):
+    """Drafts that copy the target's own next tokens for ``accept`` positions and are
+    wrong after: every row of every step accepts exactly ``accept`` drafts, emits
+    ``accept + 1`` tokens, and the sequence is still the plain greedy one."""
+    seqs, greedy, accept_lens, stats = _spec_vs_plain(
+        tmp_path, monkeypatch, force_accept=accept
+    )
+    _assert_matches_plain(seqs, greedy)
+    assert set(accept_lens) == {accept}
+    assert stats.accept_hist[accept] == len(accept_lens)
+    assert sum(stats.accept_hist) == len(accept_lens)
+    assert stats.mean_accept_length == accept
+
+
+def test_corrupted_drafts_pass_through_the_real_verifier(tmp_path, monkeypatch):
+    """Every draft shifted by one token: the verifier rejects all of them and the text
+    is still the plain greedy one (one token per row and step)."""
+    seqs, greedy, accept_lens, stats = _spec_vs_plain(
+        tmp_path, monkeypatch, corrupt=True
+    )
+    _assert_matches_plain(seqs, greedy)
+    assert set(accept_lens) == {0}
+    assert stats.mean_accept_length == 0
+
+
+def test_corrupted_drafts_with_the_verifier_bypassed_are_detected(
+    tmp_path, monkeypatch
+):
+    """The same corruption with a verifier that accepts every draft: the equality
+    check of the tests above must fail. This is what shows those tests can fail."""
+    seqs, greedy, accept_lens, _ = _spec_vs_plain(
+        tmp_path, monkeypatch, corrupt=True, bypass_verifier=True
+    )
+    assert set(accept_lens) == {K}
+    with pytest.raises(AssertionError, match="differs from plain greedy"):
+        _assert_matches_plain(seqs, greedy)
+
+
+def test_no_row_goes_unspeculated_at_max_num_seqs_concurrency(tmp_path, monkeypatch):
+    """Three requests on three ring slots (max_num_seqs = 3), all decoding: every row of
+    every step carries K drafts, so the not-speculated counter reads 0%."""
+    _, _, _, stats = _spec_vs_plain(tmp_path, monkeypatch)
+    assert stats.steps > 0 and stats.decode_rows == 3 * stats.steps
+    assert stats.unspeculated_rows == 0 and stats.unspeculated_pct == 0.0
+
+
+def test_spec_step_stats_counts_unspeculated_rows_and_the_histogram(caplog):
+    from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
+
+    s = SpecStepStats(3)
+    assert s.unspeculated_pct == 0.0 and s.mean_accept_length is None
+    # 4 decode rows: two with 3 drafts (accept 3 and 0), two without.
+    s.record_step([3, 0, 3, 0], [[1, 2, 3, 4], [9], [5], [7]])
+    assert (s.steps, s.decode_rows, s.unspeculated_rows) == (1, 4, 2)
+    assert s.unspeculated_pct == 50.0
+    assert s.accept_hist == [1, 0, 0, 1] and s.mean_accept_length == 1.5
+    with pytest.raises(ValueError, match="emitted rows"):
+        s.record_step([3], [[1], [2]])
+    with pytest.raises(ValueError, match="drafts emitted"):
+        s.record_step([2], [[1, 2, 3, 4]])  # more tokens than drafts + 1
+    with caplog.at_level("INFO", logger="vllm_neuron.vllm.spec_decode.step_stats"):
+        s.log_every(0)
+        s.log_every(2)  # steps == 1: not yet
+        assert not caplog.records
+        s.log_every(1)
+    assert "not_speculated=2 (50.0%)" in caplog.text
+    assert "accept_hist(0..3)=[1, 0, 0, 1]" in caplog.text
+
+
+def _stats_runner(NeuronModelRunner, computed, prompts):
+    """A stand-in runner for _note_spec_stats: rows a, b, c, d in batch order, with the
+    runner's own _is_decode_row and sampler-output parser bound to it."""
+    ids = ["a", "b", "c", "d"]
+    runner = types.SimpleNamespace(
+        drafter=types.SimpleNamespace(num_speculative_tokens=3),
+        input_batch=types.SimpleNamespace(
+            req_ids=ids,
+            req_id_to_index={r: i for i, r in enumerate(ids)},
+            num_computed_tokens_cpu=np.array(computed),
+            vocab_size=96,
+        ),
+        requests={r: types.SimpleNamespace(num_prompt_tokens=p) for r, p in zip(ids, prompts)},
+    )
+    for name in ("_parse_rejection_sampling_output", "_is_decode_row"):
+        setattr(runner, name, getattr(NeuronModelRunner, name).__get__(runner))
+    return runner
+
+
+def test_spec_stats_are_off_by_default_and_record_nothing(monkeypatch):
+    from vllm_neuron import envs
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
+    monkeypatch.delenv("VLLM_NEURON_SPEC_STATS_EVERY", raising=False)
+    assert envs.VLLM_NEURON_SPEC_STATS_EVERY == 0
+    runner = _stats_runner(NeuronModelRunner, [10, 20, 0, 30], [10, 10, 10, 10])
+    sched = types.SimpleNamespace(
+        num_scheduled_tokens={"a": 4, "b": 4}, scheduled_spec_decode_tokens={"a": [1, 2, 3]}
+    )
+    NeuronModelRunner._note_spec_stats(runner, sched, None, torch.zeros(4, 4, dtype=torch.long))
+    assert not hasattr(runner, "_spec_stats")  # the hook returned before recording anything
+    monkeypatch.setenv("VLLM_NEURON_SPEC_STATS_EVERY", "50")
+    assert envs.VLLM_NEURON_SPEC_STATS_EVERY == 50
+
+
+def test_runner_spec_stats_count_decode_rows_only(monkeypatch, caplog):
+    """The runner hook: a prefill row (including the last prefill chunk) is not a decode
+    row; a decode row scheduled without drafts counts as not speculated; accept lengths
+    come from the sampler output of the rows in batch order."""
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
+    monkeypatch.setenv("VLLM_NEURON_SPEC_STATS_EVERY", "1")
+    # a, b, d: decode (prompt fully computed); c: last prefill chunk (5 of 10 done, 5 scheduled)
+    runner = _stats_runner(NeuronModelRunner, [10, 20, 5, 30], [10, 10, 10, 10])
+    sched = types.SimpleNamespace(
+        num_scheduled_tokens={"d": 1, "a": 4, "b": 4, "c": 5},
+        scheduled_spec_decode_tokens={"a": [1, 2, 3], "b": [4, 5, 6]},
+    )
+    raw = torch.tensor(
+        [[7, 8, 9, 10], [7, -1, -1, -1], [5, 5, 5, 5], [11, -1, -1, -1]]
+    )
+    with caplog.at_level("INFO"):
+        NeuronModelRunner._note_spec_stats(runner, sched, None, raw)
+    s = runner._spec_stats
+    assert (s.decode_rows, s.unspeculated_rows) == (3, 1)  # a, b, d; c is prefill
+    assert s.accept_hist == [1, 0, 0, 1]  # a accepted 3, b accepted 0
+    assert "not_speculated=1 (33.3%)" in caplog.text
 
 
 @pytest.mark.parametrize(
