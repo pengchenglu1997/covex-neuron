@@ -38,6 +38,7 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.vllm.core.eviction_log import EvictionLog
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -525,6 +526,14 @@ class NeuronScheduler(Scheduler):
         # Step times are then measured from the start, so that a target set
         # later has measurements at once.
         self._control_file = envs.VLLM_NEURON_SCHEDULER_CONTROL_FILE or None
+        # Optional eviction / admission log (VLLM_NEURON_EVICTION_LOG, rank 0).
+        self._eviction_log = EvictionLog.from_env(
+            envs.VLLM_NEURON_EVICTION_LOG,
+            getattr(vllm_config.parallel_config, "data_parallel_rank", 0),
+            lambda: self._clock(),
+            block_size,
+        )
+        self._attach_eviction_log()
         self._control_checked_at: float | None = None
         self._control_mtime: int | None = None
         self._log_scheduler_options()
@@ -692,6 +701,17 @@ class NeuronScheduler(Scheduler):
                 len(self._waiting_seen),
             )
 
+    def _attach_eviction_log(self) -> None:
+        """Wrap the block pool of the current KV cache manager for the eviction
+        log. Does nothing when the log is off."""
+        if self._eviction_log is not None:
+            self._run_optional(
+                "eviction_log",
+                lambda: self._eviction_log.attach(
+                    getattr(self.kv_cache_manager, "block_pool", None)
+                ),
+            )
+
     def _lookup_enabled(self, req) -> bool:
         """Whether get_computed_blocks would read the prefix cache for req."""
         manager = self.kv_cache_manager
@@ -722,6 +742,9 @@ class NeuronScheduler(Scheduler):
         waited. Requests that have started or been preempted, grammar waiters and deferred requests keep their
         place at the front. A request's uncached count is looked up at most
         every 5 s (one lookup walks its block hashes)."""
+        if self._eviction_log is not None:
+            # Flags of an earlier pass are stale once this step skips the pass.
+            self._eviction_log.note_waiting_order({})
         if self.waiting_order == "fcfs" or len(self.waiting) < 2:
             return
         if self.has_prefill_in_running:
@@ -774,6 +797,19 @@ class NeuronScheduler(Scheduler):
         movable.sort(key=key)  # stable: FCFS among equals
         self.waiting.clear()
         self.waiting.extend(fixed + movable)
+        if self._eviction_log is not None:
+            self._eviction_log.note_waiting_order(
+                {
+                    req.request_id: bool(
+                        0
+                        < live[req.request_id][0]
+                        <= boost * (now - seen.get(req.request_id, now))
+                        if aged_cost
+                        else age and now - seen.get(req.request_id, now) >= age
+                    )
+                    for req in movable
+                }
+            )
 
     def _refresh_waiting_prefixes(self) -> None:
         """prefix_refresh_s: move the free cached blocks of every waiting
@@ -2560,12 +2596,15 @@ class NeuronScheduler(Scheduler):
             SchedulerOutput with padded token counts for prefill requests.
         """
         self._reload_control_file()
+        if self._eviction_log is not None:
+            self._run_optional("eviction_log", self._track_waiting)
         self._run_optional("ttft_guard", self._update_ttft_guard)
         self._run_optional("prefix_refresh_s", self._refresh_waiting_prefixes)
         self._run_optional("waiting_order", self._order_waiting)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
+            self._attach_eviction_log()
         logger.debug(
             "schedule() called in state %s (waiting=%d, kv_holding_waiting=%d, "
             "deferred=%d, running=%d)",
@@ -2932,6 +2971,15 @@ class NeuronScheduler(Scheduler):
                 self._release_dispatched_producers()
             )
 
+        if self._eviction_log is not None and not self._eviction_log.failed:
+            self._run_optional(
+                "eviction_log",
+                lambda: self._eviction_log.end_step(
+                    self,
+                    scheduler_output,
+                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                ),
+            )
         return scheduler_output
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
