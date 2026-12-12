@@ -121,6 +121,37 @@ def _write_packed_k_words(words, k_rows, blocks, heads, positions):
         words.index_put_(index, merged.view(torch.bfloat16).reshape(-1, d))
 
 
+def _write_packed_k_bytes(k_bytes, k_rows, blocks, heads, positions):
+    """``_write_packed_k`` on a uint8 carrier: ``k_bytes`` is [blocks, heads, block // 2, D, 2] uint8.
+
+    ``k_rows`` are FP8 rows already bitcast to uint8 (same width). A slot is read as
+    [D, 2] bytes, the lane of the live row replaced, and written back; same two parity
+    passes and the same keep-the-stored-lane rule as ``scatter_packed_k``. Only [n, D, 2]
+    tensors are touched, never a cache-sized view.
+    """
+    zeros = torch.zeros_like(blocks)
+    base = positions - positions % 2
+    for parity in (0, 1):
+        live = (positions % 2 == parity) & (blocks > 0)
+        row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
+        blk = torch.where(live, blocks, zeros)
+        null_row = torch.zeros_like(k_rows)
+        lane0, lane1 = (row, null_row) if parity == 0 else (null_row, row)
+        b0, b1 = (blk, zeros) if parity == 0 else (zeros, blk)
+        pairs = torch.stack((lane0, lane1), dim=1).transpose(1, 2).contiguous()  # [n, D, 2]
+        valid = torch.stack((b0, b1), dim=1) > 0  # [n, 2]
+        use0 = valid[:, 0]
+        pair_valid = valid.any(dim=1)
+        blk_p = torch.where(use0, b0, b1)
+        outer_p = torch.where(use0, base // 2, (base + 1) // 2)
+        # All-null pairs self-write block-0 scratch: the merge keeps the stored bytes.
+        blk_p = torch.where(pair_valid, blk_p, zeros)
+        outer_p = torch.where(pair_valid, outer_p, zeros)
+        index = (blk_p, heads, outer_p)
+        merged = torch.where(valid.unsqueeze(1), pairs, k_bytes[index]).contiguous()
+        k_bytes.index_put_(index, merged)
+
+
 def _widen_block_table_for_packed_fp8(block_table, block_size, q_heads, s_active):
     """Pad a decode block table until the packed FP8 decode kernel can read it.
 
@@ -336,7 +367,7 @@ class ErgoAttention(nn.Module):
         self.k_norm_weight = nn.Parameter(torch.ones(self.head_dim, dtype=self.dtype))
 
         # (cache dtype, packed K) when the runner binds this layer's FP8 cache as a
-        # BF16 carrier (--kv-cache-dtype-skip-layers); None otherwise.
+        # uint8 (or legacy BF16) carrier (--kv-cache-dtype-skip-layers); None otherwise.
         self._kv_view = None
         self.k_cache = None
         self.v_cache = None
@@ -354,18 +385,26 @@ class ErgoAttention(nn.Module):
         self.v_dequant = None
         self._setup_weight_loaders(nq, nkv)
 
-    # The cache tensors are stored in _k_store / _v_store. For a layer bound as a
-    # BF16 carrier ([nb, heads, block // 2, D] bf16 = the same bytes as the FP8
-    # cache), k_cache / v_cache reinterpret it here for the kernels (one bitcast per
-    # read, no reshape after it). Writes never go through these properties: they
-    # stay on the bf16 carrier (_write_kv_carrier), so the graph input keeps one
-    # dtype per buffer and no cache-sized bitcast surrounds a write.
+    # The cache tensors are stored in _k_store / _v_store. A global layer with an FP8
+    # cache is bound by the runner as a carrier of the same bytes, and k_cache /
+    # v_cache reinterpret it here for the kernels (one bitcast per read, no reshape
+    # after it). The default carrier is uint8, already in the FP8 shape (V and plain K
+    # [nb, heads, block, D], packed K [nb, heads, block // 2, D, 2]): the bitcast is
+    # same-width. The legacy carrier is bf16 ([nb, heads, block // 2, D]), which needs
+    # a width-changing bitcast that the device compiler rejects at 2,048 or more
+    # blocks. Writes never go through these properties: they stay on the carrier
+    # (_write_kv_carrier), so the graph input keeps its dtype and no cache-sized
+    # bitcast surrounds a write.
     @property
     def k_cache(self):
         c = self._k_store
         if c is None or self._kv_view is None:
             return c
         dtype, packed = self._kv_view
+        if c.dtype == torch.uint8:
+            # uint8 carrier: already the final shape ([nb, heads, block, D], packed K
+            # [nb, heads, block // 2, D, 2]); a same-width bitcast.
+            return c.view(dtype)
         if packed:
             # [nb, heads, block // 2, D] bf16 -> [.., D, 2] fp8: the trailing-dim
             # (add-dim) bitcast, with no reshape after it.
@@ -381,6 +420,8 @@ class ErgoAttention(nn.Module):
         c = self._v_store
         if c is None or self._kv_view is None:
             return c
+        if c.dtype == torch.uint8:
+            return c.view(self._kv_view[0])
         return self._as_rows(c).view(self._kv_view[0])
 
     @v_cache.setter
@@ -452,7 +493,7 @@ class ErgoAttention(nn.Module):
     def _write_kv(self, k, v, slot_mapping, block_size: int, prescaled: bool = False):
         """Write rows in head-major (head, token) order into the paged cache."""
         nkh, D = self.num_kv_heads_per_rank, self.head_dim
-        view = getattr(self, "_kv_view", None)  # (dtype, packed) of a BF16 carrier
+        view = getattr(self, "_kv_view", None)  # (dtype, packed) of a carrier
         cache_dtype = view[0] if view is not None else self.k_cache.dtype
         if cache_dtype in _FP8_DTYPES and not prescaled:
             k_flat = (k.reshape(-1, D) * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
@@ -475,7 +516,7 @@ class ErgoAttention(nn.Module):
             self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
 
     def _write_kv_carrier(self, k_flat, v_flat, index):
-        """Write into a BF16-carrier FP8 cache at the carrier level.
+        """Write into a carrier-bound FP8 cache (uint8 or BF16) at the carrier level.
 
         The cache is never reinterpreted as FP8 on the write path: only the new rows
         are (T x D bytes), bitcast to the BF16 words that hold them and index_put_
@@ -484,6 +525,15 @@ class ErgoAttention(nn.Module):
         bf16 tensor the runner bound.
         """
         dtype, packed = self._kv_view
+        if self._k_store.dtype == torch.uint8:
+            # uint8 carrier: the new rows are bitcast to uint8 (same width) and written
+            # onto the graph input as it is bound; the cache is never viewed.
+            self._v_store.index_put_(index, v_flat.to(dtype).view(torch.uint8))
+            if packed:
+                _write_packed_k_bytes(self._k_store, k_flat.to(dtype).view(torch.uint8), *index)
+            else:
+                self._k_store.index_put_(index, k_flat.to(dtype).view(torch.uint8))
+            return
         self._as_rows(self._v_store).index_put_(index, v_flat.to(dtype).view(torch.bfloat16))
         if packed:
             _write_packed_k_words(self._k_store, k_flat.to(dtype), *index)
@@ -672,12 +722,11 @@ class ErgoAttention(nn.Module):
         view = getattr(self, "_kv_view", None)
         fp8_kv = (view[0] if view is not None else self.k_cache.dtype) in _FP8_DTYPES
         # One KV head per core: drop the head dim (packed K is one dim higher).
-        k_cache = (
-            self.k_cache.squeeze(1)
-            if self.k_cache.dim() == (5 if self.fp8_packed else 4)
-            else self.k_cache
-        )
-        v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
+        k_cache, v_cache = self.k_cache, self.v_cache  # one bitcast each for a carrier layer
+        if k_cache.dim() == (5 if self.fp8_packed else 4):
+            k_cache = k_cache.squeeze(1)
+        if v_cache.dim() == 4:
+            v_cache = v_cache.squeeze(1)
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
         out, K_new, V_new = NF.attention_decode(
@@ -968,7 +1017,7 @@ class ErgoForCausalLM(nn.Module):
                 raise KeyError(f"KV cache for layer {name} not initialized")
             k_cache, v_cache = kv_caches[name][0], kv_caches[name][1]
             attn = layer.self_attn
-            # FP8 layer bound as a BF16 carrier (runner, --kv-cache-dtype-skip-layers).
+            # FP8 layer bound as a uint8 carrier (runner, --kv-cache-dtype-skip-layers).
             attn._kv_view = getattr(self, "_kv_cache_views", {}).get(name)
             attn.k_cache = k_cache
             attn.v_cache = v_cache
