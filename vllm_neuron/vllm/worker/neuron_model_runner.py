@@ -5527,6 +5527,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         ctx_for_blocks = ctx_bucket if ctx_bucket is not None else self.max_model_len
         return (ctx_for_blocks + dcp_block_size - 1) // dcp_block_size
 
+    def _pick_step_kv_segment_size(
+        self, total_num_scheduled_tokens: int, cached_seq_len: int
+    ) -> int:
+        """KV segment size of a step, 0 for the full-prefill graph.
+
+        Single source for the runtime pick in ``_build_attention_metadata``. The
+        shape-coverage test calls it too, to check the pick against the pairs
+        ``_prefill_compile_targets`` compiles. It reads only
+        ``self.neuron_config``.
+        """
+        if self.neuron_config.kv_segment_size_buckets is None:
+            return 0
+        if not segmented_prefill_supports_q_len(total_num_scheduled_tokens):
+            return 0
+        return pick_kv_segment_size(
+            cached_seq_len=cached_seq_len,
+            kv_segment_size_buckets=self.neuron_config.kv_segment_size_buckets,
+        )
+
     def _build_attention_metadata(
         self,
         padded_num_reqs: int,
@@ -5615,17 +5634,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # segmented_prefill_supports_q_len), and this must agree with
             # _prefill_compile_targets, which skips the same pairs at compile
             # time -- otherwise we would dispatch a shape we never compiled.
-            kv_segment_size = 0
-            if (
-                self.neuron_config.kv_segment_size_buckets is not None
-                and segmented_prefill_supports_q_len(total_num_scheduled_tokens)
-            ):
-                kv_segment_size = pick_kv_segment_size(
-                    cached_seq_len=cached_seq_len,
-                    kv_segment_size_buckets=(
-                        self.neuron_config.kv_segment_size_buckets
-                    ),
-                )
+            kv_segment_size = self._pick_step_kv_segment_size(
+                total_num_scheduled_tokens, cached_seq_len
+            )
             if (
                 kv_segment_size
                 and not is_decode
