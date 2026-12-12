@@ -50,8 +50,9 @@ if TYPE_CHECKING:
     VLLM_NEURON_TTFT_GUARD_TARGET_MS: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
-    # Path of a key=value file the scheduler re-reads for the three options
-    # above while the server runs (benchmark sweeps). See NeuronScheduler.
+    VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
+    # Path of a key=value file the scheduler re-reads for the scheduler
+    # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
@@ -364,10 +365,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_TTFT_GUARD_TARGET_MS": lambda: os.getenv(
         "VLLM_NEURON_TTFT_GUARD_TARGET_MS"
     ),
-    # waiting_order (fcfs | uncached_first), waiting_order_age_s: see NeuronScheduler.
+    # waiting_order (fcfs | uncached_first | aged_cost), waiting_order_age_s,
+    # waiting_order_boost: see NeuronScheduler.
     "VLLM_NEURON_WAITING_ORDER": lambda: os.getenv("VLLM_NEURON_WAITING_ORDER"),
     "VLLM_NEURON_WAITING_ORDER_AGE_S": lambda: os.getenv(
         "VLLM_NEURON_WAITING_ORDER_AGE_S"
+    ),
+    "VLLM_NEURON_WAITING_ORDER_BOOST": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_BOOST"
     ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
