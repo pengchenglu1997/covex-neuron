@@ -38,6 +38,7 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.vllm.core.step_trace import StepTrace, step_kind
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -525,6 +526,9 @@ class NeuronScheduler(Scheduler):
         # Step times are then measured from the start, so that a target set
         # later has measurements at once.
         self._control_file = envs.VLLM_NEURON_SCHEDULER_CONTROL_FILE or None
+        # Optional per-step jsonl trace (VLLM_NEURON_STEP_TRACE). None when off: the
+        # variable is read here and never again.
+        self._step_trace = self._open_step_trace()
         self._control_checked_at: float | None = None
         self._control_mtime: int | None = None
         self._log_scheduler_options()
@@ -995,7 +999,33 @@ class NeuronScheduler(Scheduler):
                 )
         return steps
 
+    def _open_step_trace(self) -> "StepTrace | None":
+        path = envs.VLLM_NEURON_STEP_TRACE
+        if not path:
+            return None
+        try:
+            trace = StepTrace(path)
+        except OSError:
+            logger.exception(
+                "VLLM_NEURON_STEP_TRACE=%s cannot be opened; no trace.", path
+            )
+            return None
+        logger.info("Step trace on: %s", path)
+        return trace
+
     def update_from_output(self, scheduler_output, model_runner_output):
+        trace = self._step_trace
+        if trace is None:
+            return self._update_from_output(scheduler_output, model_runner_output)
+        started = trace.begin_update(scheduler_output)
+        try:
+            return self._update_from_output(scheduler_output, model_runner_output)
+        finally:
+            trace.end_update(
+                scheduler_output, started, len(self.waiting) + len(self.running)
+            )
+
+    def _update_from_output(self, scheduler_output, model_runner_output):
         """Process output. Additionally, check if we can advance
         reqs with JF tokens in next iteration.
         """
@@ -2540,6 +2570,19 @@ class NeuronScheduler(Scheduler):
         return scheduler_output
 
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
+        trace = self._step_trace
+        if trace is None:
+            return self._schedule(throttle_prefills)
+        trace.begin_schedule()
+        output = self._schedule(throttle_prefills)
+        try:
+            kind = step_kind(self, output)
+        except Exception:
+            kind = "unknown"
+        trace.end_schedule(output, kind, len(self.waiting), len(self.running))
+        return output
+
+    def _schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule requests with prefill/decode separation and bucket padding.
 
         Flow:
@@ -2562,7 +2605,12 @@ class NeuronScheduler(Scheduler):
         self._reload_control_file()
         self._run_optional("ttft_guard", self._update_ttft_guard)
         self._run_optional("prefix_refresh_s", self._refresh_waiting_prefixes)
-        self._run_optional("waiting_order", self._order_waiting)
+        if self._step_trace is None:
+            self._run_optional("waiting_order", self._order_waiting)
+        else:
+            order_started = time.perf_counter()
+            self._run_optional("waiting_order", self._order_waiting)
+            self._step_trace.note_order_waiting(time.perf_counter() - order_started)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()

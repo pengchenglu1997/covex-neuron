@@ -54,6 +54,11 @@ if TYPE_CHECKING:
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
+    # File the scheduler appends one jsonl record per engine step to (sched_ms, step
+    # time, engine gap, kind, rows, tokens; engine-core process only, workers are not
+    # timed). Unset: no trace, no file. See
+    # vllm_neuron/vllm/core/step_trace.py.
+    VLLM_NEURON_STEP_TRACE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -377,6 +382,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
     ),
+    # Per-step jsonl trace of the engine loop; unset (or empty) is off.
+    "VLLM_NEURON_STEP_TRACE": lambda: os.getenv("VLLM_NEURON_STEP_TRACE") or None,
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600
