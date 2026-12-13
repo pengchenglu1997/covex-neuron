@@ -22,6 +22,7 @@ import vllm_neuron.nn as neuron_nn
 from vllm_neuron.model.qwen3 import dflash_model, dspark_model
 from vllm_neuron.model.qwen3 import model as qwen3_model
 from vllm_neuron.model.qwen3.dspark_model import (
+    RING_EMPTY,
     DSparkQwen3ForCausalLM,
     dspark_ring_window,
 )
@@ -355,6 +356,70 @@ def test_reused_slot_does_not_read_the_previous_request(tmp_path):
     ref_base, ref_drafts = reference(ck, target, fresh.history, fresh.anchor, 6, 64)
     torch.testing.assert_close(base[0], ref_base, atol=2e-4, rtol=2e-4)
     assert drafts[0].tolist() == ref_drafts
+
+
+class _NeuronLikeRing(torch.Tensor):
+    """The ring as the Neuron device treats it: an in-place op on a view of it fails
+    (as on trn2 12-13: "Can't call ReserveSpace on shared storage"); a copy to the
+    host is an ordinary tensor. With ``refuse_copy`` the whole-buffer copy_ fails too."""
+
+    refuse_copy = False
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        name = getattr(func, "__name__", "")
+        self = args[0] if args and isinstance(args[0], torch.Tensor) else None
+        if self is not None and isinstance(self, _NeuronLikeRing):
+            in_place = name == "__setitem__" or (name.endswith("_") and not name.startswith("_"))
+            if in_place and self._base is not None:
+                raise RuntimeError("Can't call ReserveSpace on shared storage.")
+            if name == "copy_" and cls.refuse_copy:
+                raise RuntimeError("copy_ refused (test)")
+            if name == "to":
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **kwargs).as_subclass(torch.Tensor)
+        return super().__torch_function__(func, types, args, kwargs)
+
+
+def _as_neuron_like(t):
+    """The ring as its own base tensor (as allocate_ring makes it), not a view: as_subclass would alias it."""
+    ring = torch.Tensor._make_subclass(_NeuronLikeRing, t.detach().clone())
+    assert ring._base is None
+    return ring
+
+
+def _ring_after_two_requests(tmp_path):
+    ck, target = _checkpoint(3), _target(3)
+    m = _drafter(tmp_path, ck, target, window=64, slots=2)
+    _step(m, [_Req(slot=0, prompt_len=30, seed=4), _Req(slot=1, prompt_len=20, seed=6)])
+    before = m.model.ring_pos.clone()
+    assert (before[0] != RING_EMPTY).any() and (before[1] != RING_EMPTY).any()
+    return m, before
+
+
+def test_free_slot_writes_no_view_of_the_ring(tmp_path):
+    """free_slot runs eagerly on the device ring; it must clear the slot without an
+    in-place op on a view of it, and leave the other slots as they were."""
+    m, before = _ring_after_two_requests(tmp_path)
+    ring = _as_neuron_like(m.model.ring_pos)
+    m.model.ring_pos = ring
+    m.model.free_slot(0)
+    assert m.model.ring_pos is ring  # written back into the same buffer
+    after = m.model.ring_pos.as_subclass(torch.Tensor)
+    assert (after[0] == RING_EMPTY).all()
+    torch.testing.assert_close(after[1:], before[1:], rtol=0, atol=0)
+
+
+def test_free_slot_replaces_the_buffer_when_the_copy_is_refused(tmp_path, monkeypatch):
+    m, before = _ring_after_two_requests(tmp_path)
+    monkeypatch.setattr(_NeuronLikeRing, "refuse_copy", True)
+    m.model.ring_pos = _as_neuron_like(m.model.ring_pos)
+    m.model.free_slot(1)
+    after = m.model.ring_pos.as_subclass(torch.Tensor)
+    assert (after[1] == RING_EMPTY).all()
+    torch.testing.assert_close(after[0], before[0], rtol=0, atol=0)
+    assert "ring_pos" in dict(m.model.named_buffers())  # still a buffer, counted in the KV budget
 
 
 def test_vocab_lookups_take_the_rank_tensor(tmp_path, monkeypatch):

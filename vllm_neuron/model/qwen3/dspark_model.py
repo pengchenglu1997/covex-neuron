@@ -31,6 +31,7 @@ there and are never read by a real request. ``RING = window + block_size``, so
 writing a block never evicts a position its own anchor still reads.
 """
 
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -51,6 +52,8 @@ from vllm_neuron.model.qwen3.dflash_model import (
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.parallel.neuron_parallel_state import try_get_rank_in_group_tensor
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+
+logger = logging.getLogger(__name__)
 
 # Position of an empty ring row. Far below any window start, and an int32
 # (an int64 sentinel such as -2**40 wraps on device and looks like position 0).
@@ -130,6 +133,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
             self.register_buffer(f"v_ring_{i}", None, persistent=False)
         self.register_buffer("ring_pos", None, persistent=False)
         self.register_buffer("_fused_kv_weight", None, persistent=False)
+        self._ring_copy_failed = False
 
     @property
     def k_ring(self) -> list[torch.Tensor] | None:
@@ -173,8 +177,24 @@ class DSparkQwen3Model(DFlashQwen3Model):
         self._build_fused_kv_buffers()
 
     def free_slot(self, slot: int) -> None:
-        """Mark every row of ``slot`` empty, for the request that takes it next."""
-        self.ring_pos[slot].fill_(RING_EMPTY)
+        """Mark every row of ``slot`` empty, for the request that takes it next.
+
+        Runs eagerly, between compiled steps. The Neuron device refuses an in-place
+        op on a view of the ring ("Can't call ReserveSpace on shared storage"), so
+        the row is cleared in a host copy and the whole buffer is written back in
+        one ``copy_``. The buffer holds ``(slots + 1) x window`` int32, a few
+        hundred KiB, once per new request. If the device also refuses that copy,
+        a new tensor with the same contents takes the buffer's place.
+        """
+        host = self.ring_pos.detach().to("cpu", copy=True)
+        host[slot] = RING_EMPTY
+        try:
+            self.ring_pos.copy_(host)
+        except RuntimeError as e:
+            if not self._ring_copy_failed:
+                logger.warning("DSpark: ring_pos.copy_ refused (%s); the cleared ring replaces the buffer", e)
+                self._ring_copy_failed = True
+            self.ring_pos = host.to(self.ring_pos.device)
 
     def _ring_write(self, layer: int, slots, positions, k, v) -> None:
         """Store K/V ``[T, nkv, D]`` of tokens at ``positions`` in ``slots`` of one layer."""
