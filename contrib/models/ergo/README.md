@@ -118,6 +118,53 @@ probe case `q5_alias_pair_u8_bf16` before serving. If it fails, `VLLM_NEURON_FP8
 layers to their own uint8 allocation so no two inputs overlap; it costs one extra buffer per FP8 layer that vLLM's block
 budget does not count. An FP8 layer whose buffer no BF16 layer uses is bound directly, with no carrier.
 
+### FP8 decode write switches
+
+The decode step of an FP8 global layer writes the new K and V rows into the cache outside the attention kernel. These
+variables select how. Each is read once at import (a compiled graph keeps the path of its trace), and each new switch is
+off by default, so the default graph is the one that was already served.
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS` | `1` | One gather and one scatter for the packed K write of a decode step, instead of two parity passes |
+| `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP` | `1` | Clamp the prescaled decode rows to the largest finite FP8 value before the cast |
+| `VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW` | `0` | `1` does that clamp without the float32 round trip: in the row dtype (BF16 / FP16 / FP32), or on the bytes of an FP8 row. Other dtypes or limits keep the float32 path. The written bytes are the same for every input except the sign bit of a NaN (see below). Only acts with `..._DECODE_CLAMP=1` |
+| `VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX` | `0` | `1` builds the write indices of a decode step (blocks, heads, positions, live, odd, take) once per KV cache group and shares them across its FP8 global layers, instead of recomputing them in each layer. The first layer stores them in the group's metadata dict under `_ergo_decode_write_index`. Written bytes are unchanged. On CPU the write section is 44 graph ops per layer without it and 18 per layer with it (the first layer of a group still has 44) |
+| `VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER` | `0` | `1` writes the decode K of a packed cache as one scatter of the new bytes into their lane (`k[block, head, pos // 2, :, pos % 2] = row`), replacing the gather of the stored slot, the select and the full-slot scatter. Needs `..._DECODE_ONE_PASS=1`; uint8-carrier and plain-FP8 caches only (the BF16 carrier keeps its word write). **Do not enable before the device microbench** (`tools/fp8_write_bench.py`): it writes single bytes at a stride of 2, which may lower to more and smaller DMA descriptors than the contiguous slot scatter it replaces |
+| `VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE` | `0` | **Timing experiments only; the output is wrong.** `1` skips the K and V cache writes of every global layer in decode, to measure what the write costs. The server refuses to start unless `VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT=1` is also set, and then logs a warning block at start. Never use a result of such a server for accuracy, quality or a benchmark claim |
+| `VLLM_NEURON_ERGO_DIAG_ALLOW_WRONG_OUTPUT` | `0` | The permission `..._DIAG_SKIP_KV_WRITE` needs; alone it changes nothing |
+
+Microbench of the write: `contrib/models/ergo/tools/fp8_write_bench.py` compiles and times only the decode write
+of 16 global layers (BF16 two `index_put_`, the current FP8 one-pass write with clamp, each switch above, all three
+together, and a no-write floor) at N = 1,024 and 7,200 blocks and batch 1, 8, 32 (200 timed iterations after the
+warm-up), and prints a table and JSON. `--cpu` is a dry run on CPU (eager timings, not device numbers).
+`NEURON_RT_VISIBLE_CORES=0 python contrib/models/ergo/tools/fp8_write_bench.py --json out.json` runs it on one
+NeuronCore; that path has not been run yet, so there are no device numbers: **to be measured**.
+
+| Option | Meaning |
+|---|---|
+| `--preset default` / `served` | Shapes. `default` is block 32 for FP8 and BF16 (what the bench always ran). `served` is the per-rank served shape: one KV head per rank, block 32 for FP8 and 16 for BF16, 1,024 and 7,200 blocks per core, batch 1, 8, 32. The preset is printed in the output header and stored in the JSON (`meta.preset`, and `block_size` in every row). `--blocks` and `--batch` override the preset's lists |
+| `--cores N` | After the single-core measurement, starts N worker processes, worker i pinned to logical core i (`NEURON_RT_VISIBLE_CORES=i`, `NEURON_LOGICAL_NC_CONFIG=2`), all running the same variant at the same shape at the same time behind a start barrier, so the chip's HBM bandwidth is shared as in the full model. A second table gives every core's median and the max over cores beside the single-core median; the JSON rows get a `concurrent` block (`per_core_median_ms`, `max_median_ms`, `max_p90_ms`, `bytes_equal_all`). Default 1: one process, as before. The parent process never opens the device; a failing worker aborts the barrier and stops the run. With `--cpu` the workers are CPU processes, so the barrier and the aggregation run in the dry run too |
+| `--compare-to old.json` | Reads an earlier JSON of this bench and prints, per variant and shape, the change in the median, the change net of the no-op row and the change in the max over cores; a warning says when the two runs used a different preset, layer count, cache or device. Stored in the JSON as `compare_to` |
+| `--g2-delta-ms X` | The full-model G2 step-time difference (`--g2-variant` minus `--g2-baseline`, default `fp8_current` minus `bf16`). The bench prints its own difference for the same pair (the max over cores when `--cores` ran, else the single core) and the ratio bench/G2, with a note when it is off by more than 30%: the bench then misses something (overlap, contention, a different lowering) and is looked into before L0 is trusted to drop candidates. Stored in the JSON as `g2` |
+
+Example for the day record: `python contrib/models/ergo/tools/fp8_write_bench.py --preset served --cores 8 --compare-to
+yesterday.json --g2-delta-ms 1.8 --json today.json`. None of the device path (workers on real cores, the barrier on a
+chip) has been run; the CPU dry run and its tests cover the barrier, the aggregation, the JSON fields, the comparison
+and the ratio note.
+
+Lane scatter and block 0: every byte of every block above 0 equals the one-pass write (also for two rows of one slot,
+which the one-pass write does not support). The one-pass write leaves block 0 unchanged for padding and non-owned rows.
+The lane scatter writes zero bytes from those rows to lane 0 of slot 0 of block 0, so that lane reads zero afterwards.
+Block 0 is the null block that padding and non-owned rows point at, and zero is finite; a block 0 that was zero stays
+zero. Whether a device kernel ever reads block 0 unmasked has not been checked. The CPU tests check the byte equality
+above and this block-0 behaviour.
+
+NaN with `..._CLAMP_NARROW=1`: a NaN row value stays NaN, but torch's BF16 clamp on CPU flips the sign of some NaN
+patterns, so the cache byte can be `0xFF` where the float32 path writes `0x7F`. Both are the e4m3fn NaN, which every
+reader treats alike. The CPU test compares the two as equal and asserts that every non-NaN input has identical bytes.
+What the Neuron clamp does with the sign of a NaN has not been checked on a device.
+
 ## Compatibility Matrix
 
 | Instance | Neuron SDK | vLLM / vllm-neuron | Python | Parallelism | Max context | KV cache | Status |
