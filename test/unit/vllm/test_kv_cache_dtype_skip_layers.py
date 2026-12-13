@@ -581,3 +581,35 @@ def test_check_and_update_config_runs_the_validator_after_the_runner_decision():
     decision = source.index("cache_neuron_model_runner_decision(vllm_config)")
     dcp = source.index("cls._validate_dcp_config(vllm_config)")
     assert decision < dcp < source.index(call)
+
+
+def test_separate_fp8_binds_its_own_fp8_buffer_without_a_carrier(monkeypatch):
+    """separate_fp8: the separate carrier's own bytes, viewed as FP8 at bind time and bound as a
+    plain FP8 cache. Graph inputs are FP8 (writes are FP8 scatters, reads need no bitcast), no
+    carrier entry, and the BF16 layers' bytes are not shared."""
+    monkeypatch.setenv("VLLM_NEURON_FP8_KV_CARRIER", "separate_fp8")
+    runner = init_runner(monkeypatch)
+    caches = runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+    gk, gv = caches[G_NAME]
+    sk, sv = caches[S_NAME]
+    assert (gk.shape, gk.dtype) == ((NUM_BLOCKS, 1, 16, D, 2), FP8)
+    assert (gv.shape, gv.dtype) == ((NUM_BLOCKS, 1, BLOCK, D), FP8)
+    assert gk.untyped_storage().data_ptr() != sk.untyped_storage().data_ptr()
+    assert gk.untyped_storage()._cdata == gv.untyped_storage()._cdata
+    assert not getattr(runner.model, "_kv_cache_views", {})
+    assert not gk.view(torch.uint8).any() and not gv.view(torch.uint8).any()
+
+    ia, ib = torch.tensor([1]), torch.tensor([4])
+
+    def step(gk, gv, sk, sv, ia, ib):
+        gk.index_put_((ia,), torch.full((1, 1, 16, D, 2), 1.0).to(FP8))
+        gv.index_put_((ia,), torch.full((1, 1, BLOCK, D), 2.0).to(FP8))
+        sk.index_put_((ib,), torch.full((1, 1, 16, D), 1.0, dtype=BF16))
+        sv.index_put_((ib,), torch.full((1, 1, 16, D), 1.0, dtype=BF16))
+        return ia.sum()
+
+    torch._dynamo.reset()
+    torch.compile(step, backend="aot_eager", fullgraph=True)(gk, gv, sk, sv, ia, ib)
+    assert gk[1].float().eq(1).all() and gv[1].float().eq(2).all()
+    assert sk[4].eq(1).all() and sv[4].eq(1).all()
+    assert not sk[1].any() and not gk[4].view(torch.uint8).any()  # the bytes are not shared

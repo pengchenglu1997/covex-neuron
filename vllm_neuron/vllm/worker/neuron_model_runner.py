@@ -745,12 +745,18 @@ def _fp8_kv_carrier_mode() -> str:
     so no two graph inputs overlap at all. It costs one extra buffer per FP8 layer (not in
     vLLM's block budget) and is the fallback if the device shows that two mutated inputs
     over the same bytes do not both keep their writes (probe case q5_alias_pair_u8_bf16).
+    ``separate_fp8``: the same own allocation, viewed as FP8 once at bind time (outside
+    the graph), and bound as a plain FP8 cache. With no BF16 bytes under it there is no
+    AOT dtype conflict to avoid, so the model needs no carrier: its graph inputs are FP8,
+    writes are FP8 scatters and reads need no bitcast. On Neuron a uint8 scatter costs
+    far more per layer than a BF16 or FP8 one, which the uint8 carriers pay on every
+    write.
     """
     mode = os.environ.get("VLLM_NEURON_FP8_KV_CARRIER", "uint8").strip().lower()
-    if mode not in ("uint8", "bf16", "separate"):
+    if mode not in ("uint8", "bf16", "separate", "separate_fp8"):
         raise ValueError(
             f"VLLM_NEURON_FP8_KV_CARRIER={mode!r} is not a carrier. "
-            "Use 'uint8', 'bf16' or 'separate'."
+            "Use 'uint8', 'bf16', 'separate' or 'separate_fp8'."
         )
     return mode
 
@@ -11288,6 +11294,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         kv_caches = {}
         # layer name -> (cache dtype, packed K) for FP8 layers bound as carriers
         kv_cache_views: dict[str, tuple[torch.dtype, bool]] = {}
+        # FP8 layers bound directly on their own buffer (VLLM_NEURON_FP8_KV_CARRIER=
+        # separate_fp8): no carrier entry, listed only for the start-up log line.
+        fp8_own_layers: list[str] = []
         for group in kv_cache_config.kv_cache_groups:
             kv_cache_spec = group.kv_cache_spec
 
@@ -11349,7 +11358,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                             carrier_mode = None
                         elif carrier_mode == "bf16" and block_size % 2:
                             carrier_mode = None
-                    if carrier_mode in ("uint8", "separate"):
+                    if carrier_mode in ("uint8", "separate", "separate_fp8"):
                         raw_u8 = _u8_alias_raws.get(id(raw_tensor))
                         if raw_u8 is None:
                             if carrier_mode == "uint8":
@@ -11361,12 +11370,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                                     device=raw_tensor.device,
                                 )
                             _u8_alias_raws[id(raw_tensor)] = raw_u8
-                        k_cache, v_cache, typed_tensor = _shared_kv_slices(
-                            raw_u8, torch.uint8, kv_shape
-                        )
+                        if carrier_mode == "separate_fp8":
+                            # Own bytes, viewed as FP8 here (same width, outside the
+                            # graph) and bound as a plain FP8 cache: no carrier entry.
+                            k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                                raw_u8, kv_cache_spec.dtype, kv_shape
+                            )
+                            fp8_own_layers.append(layer_name)
+                        else:
+                            k_cache, v_cache, typed_tensor = _shared_kv_slices(
+                                raw_u8, torch.uint8, kv_shape
+                            )
+                            kv_cache_views[layer_name] = (
+                                kv_cache_spec.dtype,
+                                k_is_packed,
+                            )
                         if k_is_packed:
                             k_cache = _shared_packed_k(k_cache, k_cache_shape)
-                        kv_cache_views[layer_name] = (kv_cache_spec.dtype, k_is_packed)
                     elif carrier_mode == "bf16":
                         carrier_shape = (
                             num_caches,
@@ -11460,6 +11480,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "KV: %d FP8 layers bound as %s carriers (reinterpreted in the model)",
                 len(kv_cache_views),
                 _fp8_kv_carrier_mode(),
+            )
+        if fp8_own_layers:
+            logger.info(
+                "KV: %d FP8 layers bound as separate_fp8 carriers (own FP8 buffers, "
+                "plain FP8 caches in the model)",
+                len(fp8_own_layers),
             )
         self.model.bind_kv_cache(kv_caches)
 
