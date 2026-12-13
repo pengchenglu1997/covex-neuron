@@ -864,6 +864,7 @@ class NeuronScheduler(Scheduler):
                 queue.remove(block)
             queue.append_n(list(moved.values()))
             self.prefix_refresh_blocks_moved += len(moved)
+        # prefix_refresh_s refreshes blocks of the global pool only (not the split sliding pool).
         # Its cost on the scheduler thread, logged once a minute.
         self._refresh_calls += 1
         self._refresh_seconds += time.perf_counter() - started
@@ -1886,7 +1887,34 @@ class NeuronScheduler(Scheduler):
         state_pool = getattr(self, "_state_pool", None)
         if state_pool is not None:
             pools.append(state_pool)
+        # The sliding pool of the split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1), last.
+        sliding_pool = getattr(self.kv_cache_manager.coordinator, "sliding_pool", None)
+        if sliding_pool is not None:
+            pools.append(sliding_pool)
         return tuple(pool.get_num_free_blocks() for pool in pools)
+
+    def _log_split_pool_free(self) -> None:
+        """Log the free ids of the sliding pool, once a minute, with the split KV pool.
+
+        KVCacheManager.usage covers the global pool only, so the sliding pool shows
+        in no other metric. Without the split pool this logs nothing.
+        """
+        coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+        sliding_pool = getattr(coordinator, "sliding_pool", None)
+        if sliding_pool is None:
+            return
+        now = self._clock()
+        logged_at = getattr(self, "_split_free_logged_at", None)
+        if logged_at is not None and now - logged_at < 60.0:
+            return
+        self._split_free_logged_at = now
+        logger.info(
+            "Split KV pool free ids: global %d of %d, sliding %d of %d",
+            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+            self.kv_cache_manager.block_pool.num_gpu_blocks - 1,
+            sliding_pool.get_num_free_blocks(),
+            sliding_pool.num_gpu_blocks - 1,
+        )
 
     def _note_prefill_refusal(
         self, running_holdback: list[Request], scheduler_output: "SchedulerOutput"
@@ -1928,7 +1956,18 @@ class NeuronScheduler(Scheduler):
             return
         request, shortfall = failed
         free = self._free_kv_blocks()
-        if shortfall is None:
+        coordinator = self.kv_cache_manager.coordinator
+        pool_need = getattr(coordinator, "last_pool_need", None)
+        if (
+            shortfall is None
+            and pool_need is not None
+            and getattr(coordinator, "sliding_pool", None) is not None
+            and len(free) == 2
+        ):
+            # Split KV pool: the coordinator kept the block need of each pool, so the
+            # sliding shortfall behind its sentinel count is known.
+            need = (max(free[0], pool_need[0]), max(free[1] + 1, pool_need[1]))
+        elif shortfall is None:
             need = tuple(blocks + 1 for blocks in free)
         else:
             # The main pool explains the refusal. The other pools need no more
@@ -2889,6 +2928,7 @@ class NeuronScheduler(Scheduler):
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
         self._note_prefill_refusal(running_holdback, scheduler_output)
+        self._log_split_pool_free()
         self._record_resumed_prefill_ends(scheduler_output)
 
         # Step 5: Restore holdbacks

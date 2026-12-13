@@ -2750,6 +2750,14 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         kv_cache_config = self.kv_cache_config
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import is_split_config
+
+        if is_split_config(kv_cache_config):
+            raise RuntimeError(
+                "CPU KV offloading does not support the split KV pool "
+                "(VLLM_NEURON_KV_SPLIT_POOL=1): the global and the sliding pool both "
+                "number their block ids from 0, and offloading addresses one id space."
+            )
         num_blocks = kv_cache_config.num_blocks
         # The scheduler side builds its transfer specs over these groups only.
         offloaded_groups = [

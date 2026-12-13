@@ -2424,6 +2424,14 @@ class NeuronModelRunnerV2:
             dense_kv_page_size,
         )
 
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import is_split_config
+
+        if is_split_config(kv_cache_config):
+            raise RuntimeError(
+                "The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) is implemented only on "
+                "Neuron Model Runner V1: its two block counts are bound by the V1 runner. "
+                "Unset VLLM_USE_V2_MODEL_RUNNER, or unset the flag."
+            )
         if self._kv_cache_config is not None:
             raise RuntimeError(
                 "initialize_kv_cache called twice; the standalone V2 runner initializes the KV "

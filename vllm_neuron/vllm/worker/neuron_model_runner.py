@@ -42,6 +42,10 @@ from vllm_neuron.utils.dtype_utils import (
     kv_cache_dtype_str_to_dtype,
 )
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.vllm.patches.split_kv_pool_patch import (
+    is_split_config,
+    tensor_num_blocks,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -751,6 +755,10 @@ def _fp8_kv_carrier_mode() -> str:
     writes are FP8 scatters and reads need no bitcast. On Neuron a uint8 scatter costs
     far more per layer than a BF16 or FP8 one, which the uint8 carriers pay on every
     write.
+
+    With ``VLLM_NEURON_KV_SPLIT_POOL=1`` no carrier is used and this setting is ignored:
+    FP8 and BF16 layers never share bytes, so each FP8 buffer is bound directly as FP8
+    (see ``split_kv_pool_patch``).
     """
     mode = os.environ.get("VLLM_NEURON_FP8_KV_CARRIER", "uint8").strip().lower()
     if mode not in ("uint8", "bf16", "separate", "separate_fp8"):
@@ -11122,6 +11130,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
+        split_pool = is_split_config(kv_cache_config)
+        if split_pool and has_kv_transfer_group():
+            raise RuntimeError(
+                "The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) does not support a KV "
+                "connector (CPU offloading, NIXL): the block ids of the global and the "
+                "sliding pool overlap and a connector addresses one id space."
+            )
 
         # TODO do we need to initialize attn_backend?
 
@@ -11174,6 +11189,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Gate on the model capability flag so every non-GK model keeps the stock
         # per-tensor allocation below.
         if getattr(self.model, "use_stacked_kv_cache", False):
+            if split_pool:
+                raise RuntimeError(
+                    "The split KV pool does not support the stacked GK KV layout."
+                )
             return self._initialize_stacked_kv_cache(kv_cache_config)
 
         # The views below cut each layer's buffer into whole pages of the layer's
@@ -11197,6 +11216,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         tensors = kv_cache_config.kv_cache_tensors
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         _layer_slices: dict[tuple, torch.Tensor] = {}
+        # layer name -> bytes per element of its cache dtype (split KV pool only)
+        _split_layer_itemsize: dict[str, int] = {}
+        if split_pool:
+            for _group in kv_cache_config.kv_cache_groups:
+                _group_dtype = getattr(_group.kv_cache_spec, "dtype", None)
+                for _name in _group.layer_names:
+                    _split_layer_itemsize[_name] = getattr(_group_dtype, "itemsize", 0)
         # A no-KV engine (e.g. an EPD vision encoder) gets an empty tensor list:
         # skip allocation and fall through so bind_kv_cache runs with empty caches.
         if tensors:
@@ -11207,7 +11233,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 # each has its own offset. Without it, every layer in it shares one buffer.
                 _has_layer_stride = getattr(tensor, "layer_stride", None) is not None
                 if _has_layer_stride:
-                    span = num_blocks * tensor.block_stride
+                    # Split KV pool: the global and the sliding tensors have their own
+                    # block counts (G and S). Without it every tensor has num_blocks.
+                    tensor_blocks = tensor_num_blocks(kv_cache_config, tensor_index)
+                    span = tensor_blocks * tensor.block_stride
                     assert tensor.layer_stride == span, (
                         "Neuron KV init needs each layer contiguous (layer-outermost); "
                         f"got layer_stride={tensor.layer_stride}, "
@@ -11227,8 +11256,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         # backing: views into a multi-GiB shared storage carry
                         # element offsets past 2**32, which the lowering path
                         # can truncate (silent cross-layer KV corruption).
+                        # Split KV pool: a buffer that only FP8 layers use is allocated
+                        # as uint8 and viewed as FP8 below, the same bytes and the
+                        # same plain FP8 binding as VLLM_NEURON_FP8_KV_CARRIER=
+                        # separate_fp8 (no carrier, no second storage object).
                         raw_tensor = torch.zeros(
-                            span, dtype=torch.int8, device=self.device
+                            span,
+                            dtype=(
+                                torch.uint8
+                                if split_pool
+                                and _split_layer_itemsize.get(layer_name) == 1
+                                else torch.int8
+                            ),
+                            device=self.device,
                         )
                         _layer_slices[key] = raw_tensor
                     kv_cache_raw_tensors[layer_name] = raw_tensor
@@ -11289,6 +11329,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 _raw = kv_cache_raw_tensors.get(_name)
                 if _raw is not None:
                     _raw_layer_dtypes.setdefault(id(_raw), set()).add(_dtype)
+        if split_pool:
+            # The split gives each dtype its own bytes. A buffer with two dtypes would put
+            # two mutated graph inputs of different dtypes over one storage object.
+            assert all(len(dtypes) == 1 for dtypes in _raw_layer_dtypes.values()), (
+                "Split KV pool: a KV buffer is used by layers of two dtypes: "
+                f"{[sorted(map(str, d)) for d in _raw_layer_dtypes.values() if len(d) > 1]}"
+            )
 
         # Build KV caches per group
         kv_caches = {}
@@ -11486,6 +11533,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "KV: %d FP8 layers bound as separate_fp8 carriers (own FP8 buffers, "
                 "plain FP8 caches in the model)",
                 len(fp8_own_layers),
+            )
+        if split_pool:
+            _n_by_dtype: dict[str, list[int]] = {}
+            for _raw_id, _dtypes in _raw_layer_dtypes.items():
+                _raw = next(
+                    r for r in kv_cache_raw_tensors.values() if id(r) == _raw_id
+                )
+                _n_by_dtype.setdefault(str(next(iter(_dtypes))), []).append(
+                    _raw.numel()
+                )
+            logger.info(
+                "KV split pool: %d global layers bound directly on %s own buffers and %d "
+                "sliding layers on %s own buffers, no carrier, no byte shared between "
+                "dtypes; buffers per dtype (count, bytes each): %s",
+                sum(1 for v in _split_layer_itemsize.values() if v == 1),
+                sum(len(v) for k, v in _n_by_dtype.items() if "float8" in k),
+                sum(1 for v in _split_layer_itemsize.values() if v != 1),
+                sum(len(v) for k, v in _n_by_dtype.items() if "float8" not in k),
+                {k: (len(v), sorted(set(v))) for k, v in _n_by_dtype.items()},
             )
         self.model.bind_kv_cache(kv_caches)
 

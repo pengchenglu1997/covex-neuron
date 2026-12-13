@@ -94,6 +94,9 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
+| `VLLM_NEURON_KV_SPLIT_POOL` | `0` | `1` splits the KV pool into an FP8 global pool and a BF16 sliding pool (see Split KV pool) |
+| `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` | `4600` | S, the block ids of the sliding pool, with the split |
+| `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` | `1` | Prefill chunks in flight, for the sizing rule and its warning |
 
 ### FP8 KV cache
 
@@ -117,6 +120,38 @@ the two writes (CPU `aot_eager` does; see `test_whole_tensor_write_back_loses_a_
 probe case `q5_alias_pair_u8_bf16` before serving. If it fails, `VLLM_NEURON_FP8_KV_CARRIER=separate` binds the FP8
 layers to their own uint8 allocation so no two inputs overlap; it costs one extra buffer per FP8 layer that vLLM's block
 budget does not count. An FP8 layer whose buffer no BF16 layer uses is bound directly, with no carrier.
+
+#### Split KV pool (`VLLM_NEURON_KV_SPLIT_POOL=1`)
+
+The carriers above exist because the four KV groups (three sliding-window, one global) share one pool of block ids, so
+the FP8 and BF16 layers overlay the same bytes. With `VLLM_NEURON_KV_SPLIT_POOL=1` (off by default; with it off the
+code path is the one described above) the pool is split instead, and no two layers of different dtypes share bytes:
+
+- **Global pool, G ids:** the 16 FP8 global layers, `layer_stride = G` pages, bound directly as FP8 (no carrier, no
+  second allocation, no extra bytes outside vLLM's budget).
+- **Sliding pool, S ids:** the 48 BF16 sliding layers (three groups of 16, which still share bytes with each other and
+  have one dtype), after the global range. G + S is the stock id count N, so the bytes are the stock bytes.
+- A second block pool serves the sliding groups. A request that cannot get sliding blocks is not scheduled and the
+  scheduler preempts, as it does for global blocks. The attention math is unchanged; only where the blocks live changes.
+- **Capacity:** the global layers get N - S ids, the whole stock id count except the sliding share. The start-up log line `KV split pool:`
+  prints G, S, the global token count (G x 32 x DCP 8), the maximum concurrency at the model length, and the sizing rule.
+- **Sizing S:** `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` (default 4600). The rule is
+  `S >= max_num_seqs x 102 + concurrent_prefills x 867`: 102 ids per decoding sequence (three groups, window 512 plus
+  two) and 867 ids per prefill chunk in flight (three groups, chunk 4096 plus window). With 32 sequences and one prefill
+  at a time that is 4,131; the default leaves 469 spare. If the scheduler runs more prompts' prefills at once, set
+  `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` to that number and raise S by 867 each, taking the ids from G.
+  The log warns when S is below the rule, and the server refuses to start if one maximum-length sequence does not fit
+  either pool.
+- **Refused:** the offload connector, Model Runner V2, speculative decoding, the stacked GK KV layout, non-FP8 KV,
+  and FP8 without `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `evict_blocks` and
+  `take_events` act on the global pool only; both exist for connectors, which are refused.
+- **Compile cache:** the sliding id count is part of the compile-cache key when the flag is on, so a new S compiles
+  again; with the flag off the keys are unchanged.
+
+What CPU tests show (`test/unit/vllm/test_split_kv_pool.py`): the config layout and bytes, admission numbers on the real
+KV cache manager, exhaustion and preemption, prefix hits, the runner binding (16 FP8 plus 16 BF16 buffers, one dtype per
+storage, disjoint ranges), and that a compiled graph with 16 FP8 plus 16 BF16 mutable inputs is accepted. What they do
+not show: the neuronx-cc compile of the new shapes, the HBM left at the chosen memory fraction, and speed.
 
 ## Compatibility Matrix
 

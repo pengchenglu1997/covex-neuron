@@ -1875,6 +1875,7 @@ class NeuronPlatform(Platform):
         cls._auto_set_neuron_connector_module_path(vllm_config)
         cls._validate_dcp_config(vllm_config)
         cls._validate_kv_cache_dtype_skip_layers(vllm_config)
+        cls._validate_split_kv_pool(vllm_config)
         # The KV cache manager publishes a KV event only for a block that prefix
         # caching stores. Without prefix caching, a KV-aware router gets an empty
         # index and no error. A CPU offloading connector publishes its own events,
@@ -2747,6 +2748,25 @@ class NeuronPlatform(Platform):
                 "explicit value stays in the engine's config, whose block size "
                 "becomes the smaller BF16 block, and fails the DCP interleave check."
             )
+
+    @classmethod
+    def _validate_split_kv_pool(cls, vllm_config) -> None:
+        """Refuse VLLM_NEURON_KV_SPLIT_POOL=1 with a configuration it cannot serve.
+
+        The split pool (see ``patches/split_kv_pool_patch.py``) needs FP8 global layers
+        with BF16 sliding layers, and refuses a KV connector (offloading, NIXL), Model
+        Runner V2 and speculative decoding. With the flag unset this does nothing.
+
+        Raises:
+            ValueError: For any refused case, with the cause.
+        """
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import (
+            split_pool_enabled,
+            validate_split_pool_config,
+        )
+
+        if split_pool_enabled():
+            validate_split_pool_config(vllm_config)
 
     @classmethod
     def _validate_dcp_config(cls, vllm_config) -> None:

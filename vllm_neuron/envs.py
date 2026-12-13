@@ -63,6 +63,11 @@ if TYPE_CHECKING:
     VLLM_NEURON_MIN_KV_BUDGET_GIB: float = 1.0
     VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION: float = 0.30
     VLLM_NEURON_RESERVED_HEADROOM_GIB: float | None = None
+    # Split KV block-id space: global (FP8) layers and sliding (BF16) layers get their
+    # own block pools and buffers. Off by default. See patches/split_kv_pool_patch.py.
+    VLLM_NEURON_KV_SPLIT_POOL: bool = False
+    VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS: int = 4600
+    VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS: int = 1
     VLLM_NEURON_WORKER_TERMINATION_TIMEOUT: int = 5
     VLLM_NEURON_NIXL_PROGRESS_THREAD_DELAY_US: int = 0
     # Build the NIXL agent with reader-writer thread sync. On by default; 0 keeps NIXL's NONE.
@@ -204,6 +209,13 @@ def maybe_convert_int(value: str | None) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _requested_sliding_blocks() -> int:
+    """S of the split KV pool. The parser is the one the patch uses."""
+    from vllm_neuron.vllm.patches.split_kv_pool_patch import requested_sliding_blocks
+
+    return requested_sliding_blocks()
 
 
 def optional_perf_int(name: str) -> int:
@@ -423,6 +435,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         maybe_convert_float(os.getenv("VLLM_NEURON_RESERVED_HEADROOM_GIB"))
         if os.getenv("VLLM_NEURON_RESERVED_HEADROOM_GIB") is not None
         else None
+    ),
+    # Split KV pool (FP8 global layers / BF16 sliding layers in separate block pools).
+    "VLLM_NEURON_KV_SPLIT_POOL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_KV_SPLIT_POOL")) or False
+    ),
+    # Block ids of the sliding pool (S). One parser: requested_sliding_blocks() in
+    # patches/split_kv_pool_patch.py (unset or empty is 4600; 0 or invalid raises).
+    "VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS": lambda: _requested_sliding_blocks(),
+    # Prefills that run at the same time, for the start-up check of S only.
+    "VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS": lambda: (
+        maybe_convert_int(os.getenv("VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS")) or 1
     ),
     # Local cache directory for model checkpoints
     "VLLM_NEURON_CHECKPOINT_CACHE": lambda: os.getenv(
