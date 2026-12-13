@@ -18,6 +18,17 @@ group_cp = NeuronModelRunner._group_cp
 check_dcp = NeuronModelRunner._check_dcp_shards_some_kv
 
 
+def stand_in_runner(**fields):
+    """A stand-in for the runner: its fields, and the real sharding check.
+
+    ``_group_cp`` and ``_check_dcp_shards_some_kv`` read a spec's sharding through
+    ``self._spec_is_dcp_sharded``, which a bare namespace lacks.
+    """
+    runner = SimpleNamespace(**fields)
+    runner._spec_is_dcp_sharded = NeuronModelRunner._spec_is_dcp_sharded
+    return runner
+
+
 def full_spec():
     return kci.FullAttentionSpec(
         block_size=BLOCK, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
@@ -31,29 +42,32 @@ def sliding_spec():
         head_size=128,
         dtype=torch.bfloat16,
         sliding_window=512,
+        # As NeuronModelRunner.get_kv_cache_spec builds it (vLLM 0.32 shards a
+        # spec over DCP unless it says otherwise).
+        dcp_sharded=False,
     )
 
 
 def test_with_dcp_only_full_attention_is_sharded():
-    runner = SimpleNamespace(cp_world_size=8, cp_rank=3)
+    runner = stand_in_runner(cp_world_size=8, cp_rank=3)
     assert group_cp(runner, full_spec()) == (8, 3)
     assert group_cp(runner, sliding_spec()) == (1, 0)
 
 
 def test_without_dcp_every_group_uses_cp_size_1():
-    runner = SimpleNamespace(cp_world_size=1, cp_rank=0)
+    runner = stand_in_runner(cp_world_size=1, cp_rank=0)
     assert group_cp(runner, full_spec()) == (1, 0)
     assert group_cp(runner, sliding_spec()) == (1, 0)
 
 
 def test_dcp_with_only_sliding_window_kv_is_refused():
     with pytest.raises(ValueError, match="--decode-context-parallel-size 1"):
-        check_dcp(SimpleNamespace(cp_world_size=8), [sliding_spec(), sliding_spec()])
+        check_dcp(stand_in_runner(cp_world_size=8), [sliding_spec(), sliding_spec()])
 
 
 def test_dcp_with_some_full_attention_kv_is_allowed():
-    check_dcp(SimpleNamespace(cp_world_size=8), [sliding_spec(), full_spec()])
-    check_dcp(SimpleNamespace(cp_world_size=1), [sliding_spec()])
+    check_dcp(stand_in_runner(cp_world_size=8), [sliding_spec(), full_spec()])
+    check_dcp(stand_in_runner(cp_world_size=1), [sliding_spec()])
 
 
 def test_sliding_window_table_clip_is_not_divided_by_dcp(monkeypatch):
