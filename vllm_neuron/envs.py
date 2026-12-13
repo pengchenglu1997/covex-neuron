@@ -40,6 +40,20 @@ if TYPE_CHECKING:
     # Select a guard filter for torch.compile. See
     # get_precompile_guard_filter_fn(). "" keeps every guard.
     VLLM_NEURON_PRECOMPILE_GUARD_FILTER: str = ""
+    # Scheduler options; when set, each overrides the neuron_config key of the
+    # same name. See NeuronScheduler.__init__.
+    VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP: Optional[str] = None
+    VLLM_NEURON_DECODE_STEPS_PER_PREFILL: Optional[str] = None
+    VLLM_NEURON_DECODE_TARGET_MS: Optional[str] = None
+    VLLM_NEURON_PREFIX_REFRESH_S: Optional[str] = None
+    VLLM_NEURON_TTFT_GUARD_S: Optional[str] = None
+    VLLM_NEURON_TTFT_GUARD_TARGET_MS: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
+    # Path of a key=value file the scheduler re-reads for the scheduler
+    # options above while the server runs (benchmark sweeps). See NeuronScheduler.
+    VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -352,6 +366,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (
         os.getenv("VLLM_NEURON_PRECOMPILE_GUARD_FILTER", "").strip().lower()
+    ),
+    # Scheduler options (prefill_chunks_per_decode_step, decode_steps_per_prefill,
+    # decode_target_ms). When set, each overrides the neuron_config key of the
+    # same name. Environment variables are not part of vLLM's config hash, so
+    # switching a scheduler option this way keeps the precompile cache warm;
+    # the same option in --additional-config changes the hash and the next
+    # start traces the model again.
+    "VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP": lambda: os.getenv(
+        "VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP"
+    ),
+    "VLLM_NEURON_DECODE_STEPS_PER_PREFILL": lambda: os.getenv(
+        "VLLM_NEURON_DECODE_STEPS_PER_PREFILL"
+    ),
+    "VLLM_NEURON_DECODE_TARGET_MS": lambda: os.getenv("VLLM_NEURON_DECODE_TARGET_MS"),
+    # prefix_refresh_s, ttft_guard_s, ttft_guard_target_ms: see NeuronScheduler.
+    "VLLM_NEURON_PREFIX_REFRESH_S": lambda: os.getenv("VLLM_NEURON_PREFIX_REFRESH_S"),
+    "VLLM_NEURON_TTFT_GUARD_S": lambda: os.getenv("VLLM_NEURON_TTFT_GUARD_S"),
+    "VLLM_NEURON_TTFT_GUARD_TARGET_MS": lambda: os.getenv(
+        "VLLM_NEURON_TTFT_GUARD_TARGET_MS"
+    ),
+    # waiting_order (fcfs | uncached_first | aged_cost), waiting_order_age_s,
+    # waiting_order_boost: see NeuronScheduler.
+    "VLLM_NEURON_WAITING_ORDER": lambda: os.getenv("VLLM_NEURON_WAITING_ORDER"),
+    "VLLM_NEURON_WAITING_ORDER_AGE_S": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_AGE_S"
+    ),
+    "VLLM_NEURON_WAITING_ORDER_BOOST": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_BOOST"
+    ),
+    "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
+        "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
     ),
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
