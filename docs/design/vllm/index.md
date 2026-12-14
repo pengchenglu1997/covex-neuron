@@ -25,6 +25,7 @@ framework. For user-facing configuration, see the
 | [Structured outputs and tool calling](structured-outputs-and-tool-calling.md) | JSON, regex, grammar-constrained generation |
 | [Disaggregated inference](disaggregated-inference.md) | DI architecture, NIXL transport, hybrid TP, DCP |
 | [CPU KV offloading](cpu-kv-offloading.md) | Host tier of the prefix cache, copy modes, ordering against executions |
+| [CPU KV offloading with DCP](cpu-kv-offloading-dcp.md) | Design: per-rank spill and fill, hit alignment, sliding-window tails, CPU test plan |
 | [GPT-OSS-120B decode megakernel](gpt-oss-gk-decode.md) | Single-NEFF decode for the whole GPT-OSS-120B decoder stack |
 
 :::{toctree}
@@ -49,5 +50,6 @@ multi-lora
 structured-outputs-and-tool-calling
 disaggregated-inference
 cpu-kv-offloading
+cpu-kv-offloading-dcp
 gpt-oss-gk-decode
 :::

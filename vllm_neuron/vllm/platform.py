@@ -2670,6 +2670,51 @@ class NeuronPlatform(Platform):
         )
 
     @classmethod
+    def _validate_dcp_offloading_config(cls, vllm_config, kv_config) -> None:
+        """The CPU KV offloading configurations that DCP covers; everything else is refused.
+
+        Covered: the sync copy mode, one KV block per chunk, one pipeline stage, no
+        prefill context parallelism and no vLLM data parallelism. Each rank copies its
+        own pages by block id (a DCP-sharded block is a stripe of a logical block, a
+        sliding-window block is replicated), so no transfer crosses ranks.
+        docs/design/vllm/cpu-kv-offloading-dcp.md describes the design.
+        """
+        from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
+            _requested_xfer_mode,
+        )
+
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        extra = kv_config.kv_connector_extra_config or {}
+        if _requested_xfer_mode(extra) == "async":
+            raise ValueError(
+                f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
+                'supports xfer_mode "sync" only; got "async". Set "xfer_mode" to '
+                '"sync" or "auto" in kv_connector_extra_config'
+            )
+        if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
+            raise ValueError(
+                "CPU KV offloading with DCP stores one KV block per chunk; remove "
+                "blocks_per_chunk and block_size from kv_connector_extra_config"
+            )
+        if extra.get("canonical_layout"):
+            raise ValueError(
+                "CPU KV offloading with DCP does not support canonical_layout; remove "
+                "it from kv_connector_extra_config"
+            )
+        parallel_config = vllm_config.parallel_config
+        for name, label in (
+            ("pipeline_parallel_size", "pipeline parallelism"),
+            ("prefill_context_parallel_size", "prefill context parallelism"),
+            ("data_parallel_size", "vLLM data parallelism"),
+        ):
+            value = getattr(parallel_config, name, 1) or 1
+            if value != 1:
+                raise ValueError(
+                    f"CPU KV offloading with DCP does not support {label} "
+                    f"({name}={value}); set {name} to 1"
+                )
+
+    @classmethod
     def _validate_dcp_config(cls, vllm_config) -> None:
         """Validate all constraints for decode_context_parallel_size > 1."""
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -2697,18 +2742,23 @@ class NeuronPlatform(Platform):
             )
 
         # DI is optional: prefill and decode share one layout/semantics, so DCP
-        # runs single-node. If a connector IS set (P/D split) it must be Nixl.
-        # check_and_update_config runs this after the connector redirect, so the
-        # names are the Neuron ones. There --kv-offloading-size has become a
-        # NeuronOffloadingConnector, which does not handle the DCP block span.
+        # runs single-node. If a connector IS set it is Nixl (P/D split) or the CPU
+        # offloading connector (host KV tier). check_and_update_config runs this
+        # after the connector redirect, so the names are the Neuron ones, and
+        # --kv-offloading-size has become a NeuronOffloadingConnector.
         kv_config = vllm_config.kv_transfer_config
-        if kv_config is not None and kv_config.kv_connector != "NeuronNixlConnector":
-            raise ValueError(
-                "DCP requires kv_connector='NeuronNixlConnector', got "
-                f"{kv_config.kv_connector!r}; CPU KV offloading (--kv-offloading-size "
-                "or OffloadingConnector) does not support DCP. "
-                'Set "kv_connector": "NeuronNixlConnector" in --kv-transfer-config'
-            )
+        if kv_config is not None:
+            if kv_config.kv_connector == "NeuronOffloadingConnector":
+                cls._validate_dcp_offloading_config(vllm_config, kv_config)
+            elif kv_config.kv_connector != "NeuronNixlConnector":
+                raise ValueError(
+                    "DCP requires kv_connector='NeuronNixlConnector' or "
+                    f"'NeuronOffloadingConnector', got {kv_config.kv_connector!r}; "
+                    "a MultiConnector (CPU KV offloading next to another connector) "
+                    "does not support DCP. Set "
+                    '"kv_connector": "NeuronNixlConnector" or "OffloadingConnector" '
+                    "in --kv-transfer-config"
+                )
 
         # Each KV head must be replicated across a complete DCP group, and its
         # GQA query-head group must split evenly across those ranks.

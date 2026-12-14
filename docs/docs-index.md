@@ -368,6 +368,7 @@ Run the automated debugger pipeline and interpret results.
 | [Structured outputs and tool calling](design/vllm/structured-outputs-and-tool-calling.md) | JSON, regex, grammar-constrained generation |
 | [Disaggregated inference](design/vllm/disaggregated-inference.md) | DI architecture, NIXL transport, hybrid TP, DCP |
 | [CPU KV offloading](design/vllm/cpu-kv-offloading.md) | Host tier of the prefix cache, copy modes, ordering against executions |
+| [CPU KV offloading with DCP](design/vllm/cpu-kv-offloading-dcp.md) | Design: per-rank spill and fill, hit alignment, sliding-window tails, CPU test plan |
 | [GPT-OSS-120B decode megakernel](design/vllm/gpt-oss-gk-decode.md) | Single-NEFF decode for the whole GPT-OSS-120B decoder stack |
 
 ### Framework

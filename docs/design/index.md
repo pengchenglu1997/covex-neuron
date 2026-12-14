@@ -53,6 +53,7 @@ How vLLM Neuron works under the hood — parallelism strategies, plugin integrat
 | [Structured outputs and tool calling](vllm/structured-outputs-and-tool-calling.md) | JSON, regex, grammar-constrained generation |
 | [Disaggregated inference](vllm/disaggregated-inference.md) | DI architecture, NIXL transport, hybrid TP, DCP |
 | [CPU KV offloading](vllm/cpu-kv-offloading.md) | Host tier of the prefix cache, copy modes, ordering against executions |
+| [CPU KV offloading with DCP](vllm/cpu-kv-offloading-dcp.md) | Design: per-rank spill and fill, hit alignment, sliding-window tails, CPU test plan |
 | [GPT-OSS-120B decode megakernel](vllm/gpt-oss-gk-decode.md) | Single-NEFF decode for the whole GPT-OSS-120B decoder stack |
 
 ## Framework

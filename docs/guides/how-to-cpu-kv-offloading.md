@@ -36,8 +36,10 @@ the HBM prefix cache already holds them.
   cache. A host tier that is not larger than HBM adds few hits.
 - **Lock limit (`async` mode only):** The container can lock the tier's memory:
   `ulimit -l unlimited`, or `--ulimit memlock=-1` for a Docker container.
-- **No DCP:** Decode-context parallelism is off. CPU KV offloading does not
-  support DCP.
+- **DCP (optional):** With decode-context parallelism, CPU KV offloading runs in
+  `sync` mode only, with one pipeline stage, no prefill context parallelism and
+  no vLLM data parallelism. `xfer_mode` `auto` picks `sync`. See
+  [CPU KV offloading with DCP](../design/vllm/cpu-kv-offloading-dcp.md).
 
 ## Instructions
 
@@ -265,7 +267,8 @@ Set these options in `kv_connector_extra_config`:
 
 ## Limitations
 
-- Decode-context parallelism is not supported.
+- With decode-context parallelism, only the `sync` mode is covered, with no
+  pipeline parallelism, prefill context parallelism or vLLM data parallelism.
 - A chunk is one KV block. Leave out `blocks_per_chunk` and `block_size` in
   `kv_connector_extra_config`, or set only one of them: `blocks_per_chunk` to 1,
   or `block_size` to the KV cache block size. vLLM refuses a configuration that
@@ -355,10 +358,14 @@ The message starts with `--kv-offloading-size would replace kv_connector`.
 
 ### The server refuses CPU offloading with DCP
 
-The message is `DCP requires kv_connector='NeuronNixlConnector', got
-'NeuronOffloadingConnector'`.
+The message names the setting that DCP does not cover: `supports xfer_mode "sync"
+only`, `one KV block per chunk`, `does not support canonical_layout`, `does not
+support pipeline parallelism` (or prefill context parallelism, vLLM data
+parallelism), or `a MultiConnector ... does not support DCP`.
 
-- **Possible solution:** Turn off DCP, or turn off CPU KV offloading.
+- **Possible solution:** Remove or change that setting. Set `xfer_mode` to
+  `sync` or `auto`, leave out `blocks_per_chunk` and `block_size`, and give the
+  offloading connector without a `MultiConnector`. Or turn off DCP.
 
 ### Host hits are rare
 
