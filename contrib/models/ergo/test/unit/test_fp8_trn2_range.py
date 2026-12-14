@@ -105,3 +105,50 @@ def test_fp8_clamp_max_is_240_on_trn2_and_448_on_trn3():
         env = dict(os.environ, NEURON_PLATFORM_TARGET_OVERRIDE=target, VLLM_NEURON_CPU_MODE="1")
         out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
         assert out.stdout.strip().splitlines()[-1] == want, (target, out.stdout[-300:], out.stderr[-300:])
+
+
+def _slots_at(positions):
+    return torch.tensor(positions) + 2 * BLOCK  # block 2
+
+
+def test_rejected_verify_rows_leave_committed_fp8_bytes_unchanged():
+    """Speculative verify writes several rows per request; rejected ones are rewritten by the next step.
+
+    Committed positions must hold the same FP8 bytes as plain one-token decode, in the packed K layout
+    where two positions share one slot (the writes keep the stored lane of the other position).
+    """
+    g = torch.Generator().manual_seed(1)
+    true_k, true_v = (torch.randn(11, D, generator=g).to(torch.bfloat16) * 4 for _ in range(2))
+    junk_k, junk_v = (torch.randn(11, D, generator=g).to(torch.bfloat16) * 4 for _ in range(2))
+
+    ref = _attn(packed=True)
+    for p in range(11):  # plain decode, one token per step
+        ErgoAttention._write_kv(ref, true_k[p : p + 1].unsqueeze(0), true_v[p : p + 1].unsqueeze(0),
+                                _slots_at([p]), BLOCK, False, True)
+
+    got = _attn(packed=True)
+    for p in range(6):  # committed prefix
+        ErgoAttention._write_kv(got, true_k[p : p + 1].unsqueeze(0), true_v[p : p + 1].unsqueeze(0),
+                                _slots_at([p]), BLOCK, False, True)
+    rows = [6, 7, 8, 9]  # verify step: position 6 is accepted, 7..9 are rejected drafts (junk values)
+    k = torch.cat([true_k[6:7], junk_k[7:10]])
+    v = torch.cat([true_v[6:7], junk_v[7:10]])
+    ErgoAttention._write_kv(got, k.unsqueeze(0), v.unsqueeze(0), _slots_at(rows), BLOCK, False, False)
+    assert not torch.equal(got.k_cache.view(torch.uint8), ref.k_cache.view(torch.uint8))  # junk is really in the cache
+    rows = [7, 8, 9, 10]  # next step re-writes the rejected positions with the real values
+    ErgoAttention._write_kv(got, true_k[7:11].unsqueeze(0), true_v[7:11].unsqueeze(0), _slots_at(rows), BLOCK, False, False)
+
+    assert torch.equal(got.k_cache[1:].contiguous().view(torch.uint8), ref.k_cache[1:].contiguous().view(torch.uint8))
+    assert torch.equal(got.v_cache[1:].contiguous().view(torch.uint8), ref.v_cache[1:].contiguous().view(torch.uint8))
+
+
+def test_one_pass_write_is_not_safe_for_verify_rows():
+    """Negative control: the decode one-pass K write assumes one row per slot; with two positions of one
+    slot in the same call it loses a lane, so verify steps (S > 1) must keep the two-pass write."""
+    g = torch.Generator().manual_seed(2)
+    k = torch.randn(2, D, generator=g).to(torch.bfloat16) * 4
+    v = torch.randn(2, D, generator=g).to(torch.bfloat16) * 4
+    a, b = _attn(packed=True), _attn(packed=True)
+    ErgoAttention._write_kv(a, k.unsqueeze(0), v.unsqueeze(0), _slots_at([6, 7]), BLOCK, False, False)
+    ErgoAttention._write_kv(b, k.unsqueeze(0), v.unsqueeze(0), _slots_at([6, 7]), BLOCK, False, True)
+    assert not torch.equal(a.k_cache.contiguous().view(torch.uint8), b.k_cache.contiguous().view(torch.uint8))
