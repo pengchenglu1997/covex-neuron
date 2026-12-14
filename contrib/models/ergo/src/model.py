@@ -1004,6 +1004,16 @@ class ErgoForCausalLM(nn.Module):
     def __init__(self, config: ErgoConfig):
         super().__init__()
         self.config = config
+        if len(config.layer_types) != config.num_hidden_layers:
+            raise ValueError(
+                f"layer_types has {len(config.layer_types)} entries for "
+                f"{config.num_hidden_layers} layers"
+            )
+        if os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip():
+            logger.warning(
+                "[ergo] VLLM_NEURON_ERGO_NUM_LAYERS is set: building only the first %d decoder "
+                "layers. The output is not that of the full model.", config.num_hidden_layers,
+            )
         self.model = ErgoModel(config)
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
