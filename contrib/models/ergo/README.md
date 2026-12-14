@@ -93,6 +93,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
+| `VLLM_NEURON_ERGO_NUM_LAYERS` | unset | `N` builds and loads only the first N decoder layers (same layer pattern: N=4 has three sliding-window layers and one global layer, one dense and three MoE), then the final norm and LM head. For a bring-up server that starts in minutes with the real weights, a small KV pool and the same code path. Later layers are never read. Output is not that of the full model; never use it for results. Must be set in the environment of every vLLM process; the shard cache is keyed by layer count |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 
 ### FP8 KV cache
