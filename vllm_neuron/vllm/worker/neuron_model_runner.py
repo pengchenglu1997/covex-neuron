@@ -13,7 +13,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
@@ -99,6 +99,7 @@ from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer, spec_context_gat
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
 from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
+from vllm_neuron.utils.dcp_alignment import StepRow, dcp_prefill_cached_seq_len
 from vllm_neuron.utils.bucket_utils import (
     SUPPORTED_KV_SEGMENT_SIZES,
     get_max_num_batched_tokens,
@@ -4271,6 +4272,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             max_num_draft_tokens,
             cached_seq_len,
             max_decode_ctx_len=max_decode_ctx_len,
+            step_rows=(
+                [
+                    StepRow(
+                        req_id,
+                        int(self.input_batch.num_computed_tokens_cpu[i]),
+                        int(actual_num_tokens[i]),
+                        int(num_scheduled_tokens_padded[i]),
+                    )
+                    for i, req_id in enumerate(req_ids)
+                ]
+                if self.cp_world_size > 1
+                else None
+            ),
         )
 
         # Spec decoding
@@ -5552,6 +5566,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         max_num_draft_tokens: int,
         cached_seq_len: int = 0,
         max_decode_ctx_len: int = 0,
+        step_rows: Sequence[StepRow] | None = None,
     ) -> AttentionMetadata | None:
         """
         Build attention metadata for KV cache and attention computation.
@@ -5566,6 +5581,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 slots (already MAX-reduced via `_get_dp_padding`). Drives the
                 `decode_context_length_buckets` pick for non-SWA decode
                 groups; ignored when bucketing is unset or the group is SWA.
+            step_rows: The scheduled requests of the step, for the DCP prefill start
+                check (see ``dcp_prefill_cached_seq_len``). None checks the batch
+                maximum ``cached_seq_len`` only.
 
         Returns:
             AttentionMetadata object or None for simplified cases
@@ -5606,15 +5624,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 blk_table.slot_mapping.gpu = slot_mapping_cpu.to(self.device)
             slot_mapping = blk_table.slot_mapping.gpu[:total_num_scheduled_tokens]
             if not is_decode and self.cp_world_size > 1:
-                I = block_size
-                W = self.cp_world_size
-                ownership_stride = W * I
-                if cached_seq_len % ownership_stride != 0:
-                    raise ValueError(
-                        "DCP prefill requires cached_seq_len to be divisible by "
-                        "decode_context_parallel_size * block_size "
-                        f"({W} * {I} = {ownership_stride}); got {cached_seq_len}."
-                    )
+                # Every prefill chunk starts on the ownership stride. A decode row of the
+                # same step sits at any position and does not count; the device gets the
+                # cached length of the prefill rows.
+                cached_seq_len = dcp_prefill_cached_seq_len(
+                    step_rows,
+                    cached_seq_len,
+                    self.cp_world_size,
+                    block_size,
+                    decode_token_threshold,
+                )
             # Do not cache this tensor. ``cached_seq_len`` is the largest computed-token
             # count in the batch, and it increases on each decode step. A cache therefore
             # misses every time, and it holds one tensor for each value that the run sees.

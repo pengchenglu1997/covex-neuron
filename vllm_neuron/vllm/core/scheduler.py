@@ -12,6 +12,7 @@ import math
 import os
 import time
 from collections import deque
+from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
@@ -2684,6 +2685,9 @@ class NeuronScheduler(Scheduler):
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
         interleave_decode_step = False
+        # True when the base scheduler sees prefill requests only (3.1 and 3.2): the
+        # decodes are hidden, so no step row needs a drafting slot.
+        prefill_only_step = False
         running_decodes = (
             [req for req in self.running if not self._is_prefill_request(req)]
             if self.prefill_chunks_per_decode_step
@@ -2715,6 +2719,7 @@ class NeuronScheduler(Scheduler):
             )
         elif self.has_prefill_in_running:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
+            prefill_only_step = True
             running_holdback = [
                 req for req in self.running if not self._is_prefill_request(req)
             ]
@@ -2751,6 +2756,7 @@ class NeuronScheduler(Scheduler):
             )
         elif can_start_prefill:
             # 3.2 New requests waiting for prefill - hide decode requests
+            prefill_only_step = True
             running_holdback = self.running
             self.running = []
             if cap_deferred_admission:
@@ -2852,7 +2858,8 @@ class NeuronScheduler(Scheduler):
                 self.max_num_active_reqs -= hidden_count
         self._failed_kv_allocation = None
         try:
-            scheduler_output = self._call_base_schedule(throttle_prefills)
+            with self._prefill_chunk_budget(prefill_only_step):
+                scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
@@ -2939,6 +2946,45 @@ class NeuronScheduler(Scheduler):
             )
 
         return scheduler_output
+
+    def _drafting_slots(self) -> int:
+        """Return the input slots per request that the base scheduler keeps free for drafting.
+
+        DSpark with K = 7 keeps K - 1 = 6. Zero without speculative decoding.
+        """
+        spec = self.vllm_config.speculative_config
+        return spec.max_num_new_slots_for_drafting if spec is not None else 0
+
+    @contextmanager
+    def _prefill_chunk_budget(self, prefill_only_step: bool):
+        """Give a prefill-only step the same chunk budget as a server without drafting.
+
+        The base scheduler cuts a chunk to ``max_num_batched_tokens`` less the drafting
+        slots (2048 - 6 = 2042 for DSpark), which keeps room for the draft rows that a
+        decode batch adds to its step. A step that holds prefill requests only (decodes
+        are hidden, and a prompt chunk is never padded with drafts) adds no such rows,
+        and the step pads to the same bucket either way. With the slots kept free, the
+        first chunk of a long prompt ends at 2042 and the next one starts there. With DCP
+        every prefill chunk must start on the ownership stride (DCP size times KV block
+        size: 8 * 32 = 256), and the model runner refuses 2042. This raises the base
+        scheduler's input budget by the slots for the one call, so a chunk is the
+        configured budget again (2048), as without speculation. It never shortens a
+        chunk, so a final chunk and a prompt of fewer than 256 tokens run as before. A
+        decode step and an interleaved decode step keep the base budget.
+
+        Args:
+            prefill_only_step: True when the base scheduler sees prefill requests only.
+        """
+        slots = self._drafting_slots() if prefill_only_step else 0
+        if slots <= 0:
+            yield
+            return
+        config = self.scheduler_config
+        config.max_num_batched_tokens += slots
+        try:
+            yield
+        finally:
+            config.max_num_batched_tokens -= slots
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""

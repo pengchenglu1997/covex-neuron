@@ -127,6 +127,10 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   tokens the on-device rejection sampler takes in one step. With `--max-num-seqs 32` that is 7; at 28 or fewer it is 8.
   A smaller `num_speculative_tokens` in `--speculative-config` is also accepted.
 - **Async scheduling is turned off** for DSpark with DCP (the server logs a warning).
+- **Prompt chunks stay 2,048 tokens** with DSpark, as without it. vLLM keeps `K - 1` input slots free for drafting, which cuts
+  a chunk to 2,042, and with DCP every chunk after the first must start on a multiple of 256 (DCP size x KV block size): the
+  runner raised `DCP prefill requires cached_seq_len to be divisible by ... (8 * 32 = 256); got 2042` at the second chunk of
+  a prompt over 2,042 tokens. A step that holds prompt chunks only keeps no slots free; decode steps still do.
 - **Drafter attention window:** `VLLM_NEURON_DSPARK_WINDOW` tokens (default 4096; the checkpoint was trained with 32768).
   The drafter keeps its own KV in device memory (the ring), `window + 8` positions for each of `max-num-seqs + 1` slots,
   outside vLLM's KV cache. Per core at TP 64 (one KV head of 128 per rank, 5 layers, BF16) it is
