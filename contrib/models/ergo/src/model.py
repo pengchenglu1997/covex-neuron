@@ -49,7 +49,7 @@ from vllm_neuron.utils.weight_loader import (
     sharding_weight_loader,
 )
 
-from .config import ErgoConfig
+from .config import ErgoConfig, last_layer_attn_only
 from .moe import ErgoMoE, relu2
 
 logger = logging.getLogger(__name__)
@@ -914,6 +914,9 @@ class ErgoDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = ErgoRMSNorm(H, eps)
         self.attention_residual_gate = ErgoResidualGate(H)
         self.feedforward_residual_gate = ErgoResidualGate(H)
+        # Layer trace (debug): stop after the attention block. Set by ErgoModel on the
+        # last layer only; a plain Python bool, so a traced forward specialises on it.
+        self.attn_only = False
 
     def _ffn(self, x: torch.Tensor, is_decode: bool, token_mask=None) -> torch.Tensor:
         """x: this core's tokens (all tokens in decode, a token shard in prefill)."""
@@ -945,6 +948,8 @@ class ErgoDecoderLayer(nn.Module):
         x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
         x = self.post_attention_layernorm(x)
         hidden_states = self.attention_residual_gate(x, residual)
+        if self.attn_only:
+            return hidden_states
 
         residual = hidden_states
         x = self.pre_feedforward_layernorm(hidden_states).to(self.dtype)
@@ -975,6 +980,8 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
+        if last_layer_attn_only():
+            self.layers[-1].attn_only = True
 
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
         sp = not is_decode and self.world_size > 1
@@ -1013,6 +1020,11 @@ class ErgoForCausalLM(nn.Module):
             logger.warning(
                 "[ergo] VLLM_NEURON_ERGO_NUM_LAYERS is set: building only the first %d decoder "
                 "layers. The output is not that of the full model.", config.num_hidden_layers,
+            )
+        if last_layer_attn_only():
+            logger.warning(
+                "[ergo] VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY is set: the last built layer "
+                "skips its MLP. The output is not that of the full model."
             )
         self.model = ErgoModel(config)
         self.tp_group = get_tp_group()
