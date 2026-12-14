@@ -173,11 +173,20 @@ kernels, limits c16–c32.
 
 ## Testing
 
-CPU tests (no Neuron devices, no weights), from the repository root:
+CPU tests (no Neuron devices, no weights), from the repository root. `scripts/cpu-tests.sh` is the one entry point: it sets the
+environment, runs the named groups (`ergo`, `fp8`, `sched`, `dspark`, `diag`; `all` is the default) and prints one summary line per
+group. `scripts/cpu-tests.sh --help` lists the groups and options.
 
 ```bash
-VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ergo/test/unit -v
+scripts/cpu-tests.sh ergo fp8        # selected groups
+scripts/cpu-tests.sh                 # all groups
+scripts/cpu-tests.sh e2e             # the tiny end-to-end FP8 test (marker slow, minutes)
+scripts/cpu-tests.sh lint            # ruff on the python files changed against origin/main
+VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ergo/test/unit -v   # plain pytest, same selection as the ergo group
 ```
+
+Tests marked `slow` (the tiny end-to-end test `test_tiny_e2e_fp8.py`; its chunk 512 cases are xfail for now) and `device` (the
+integration test below) are left out of the default pytest run; select them with `-m slow` or `-m device`.
 
 The integration test serves the real checkpoint with the configuration above on a `trn2.48xlarge` and checks answers, a passkey
 and greedy determinism:
