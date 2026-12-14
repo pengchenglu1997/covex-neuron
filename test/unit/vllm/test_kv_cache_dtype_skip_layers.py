@@ -8,6 +8,7 @@ on Ergo per rank, global FP8 32 x 256 B and sliding BF16 16 x 512 B are both 8,1
 """
 
 import inspect
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -272,6 +273,10 @@ def kv_cache_config(g_spec, s_spec):
 
 
 def init_runner(monkeypatch):
+    # The aliasing carriers are what most tests below check; the runner's default is separate_fp8
+    # (test_default_carrier_does_not_alias_the_bf16_bytes). A test that sets the variable keeps its value.
+    if "VLLM_NEURON_FP8_KV_CARRIER" not in os.environ:
+        monkeypatch.setenv("VLLM_NEURON_FP8_KV_CARRIER", "uint8")
     runner = make_runner("fp8_e4m3", SKIP_SLIDING)
     runner.max_num_reqs = 1
     runner.max_model_len = 4096
@@ -613,3 +618,31 @@ def test_separate_fp8_binds_its_own_fp8_buffer_without_a_carrier(monkeypatch):
     assert gk[1].float().eq(1).all() and gv[1].float().eq(2).all()
     assert sk[4].eq(1).all() and sv[4].eq(1).all()
     assert not sk[1].any() and not gk[4].view(torch.uint8).any()  # the bytes are not shared
+
+
+def test_default_carrier_does_not_alias_the_bf16_bytes(monkeypatch):
+    """The default binds the FP8 layer to its own zero-filled bytes: a BF16 layer's writes (padding rows go to
+    the null block 0, a freed block keeps its last owner's bytes) never show up as FP8 values. The aliasing
+    carriers do read them: that is the NaN of the tiny end-to-end arm fp8_u8_p0."""
+    runner = init_runner(monkeypatch)  # sets uint8 when nothing is set; the default is checked after undoing it
+    monkeypatch.delenv("VLLM_NEURON_FP8_KV_CARRIER", raising=False)
+    assert nmr._fp8_kv_carrier_mode() == "separate_fp8"
+    caches = runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+    gk, gv = caches[G_NAME]
+    sk, sv = caches[S_NAME]
+    assert gk.dtype == FP8 and gv.dtype == FP8
+    sk.fill_(1.0)
+    sv.fill_(-3.0)  # BF16 writes everywhere, block 0 included
+    assert not gk.view(torch.uint8).any() and not gv.view(torch.uint8).any()
+
+
+def test_uint8_carrier_shows_the_bf16_bytes_as_fp8_values(monkeypatch):
+    """Negative control of the test above: with the uint8 alias the BF16 layer's bytes are the FP8 layer's bytes,
+    and a byte of exponent 15 (0x7F here) is inf or NaN under the trn2 legacy e4m3."""
+    monkeypatch.setenv("VLLM_NEURON_FP8_KV_CARRIER", "uint8")
+    runner = init_runner(monkeypatch)
+    caches = runner.initialize_kv_cache(kv_cache_config(global_spec(), sliding_spec()))
+    gk, _ = caches[G_NAME]
+    sk, _ = caches[S_NAME]
+    sk[0].view(torch.int16).fill_(0x7F7F)  # a BF16 element whose two bytes are 0x7F
+    assert (gk[0].view(torch.uint8) == 0x7F).any()

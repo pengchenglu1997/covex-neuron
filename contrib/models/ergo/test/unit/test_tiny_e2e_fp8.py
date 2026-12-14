@@ -396,7 +396,25 @@ def test_bf16_reference_is_self_consistent(tiny_checkpoint, chunk_name):
     assert len({tuple(r[n]["tokens"]) for n in ("short", "mid", "two_chunks", "three_chunks")}) > 1
 
 
-@pytest.mark.parametrize("arm", [a for a in ARMS if a != "bf16"])
+# The uint8 carrier binds the FP8 layer over the bytes of the BF16 layers: BF16 padding writes (null block 0) and
+# freed blocks show up as FP8 bytes, many of them inf/NaN under e4m3, and the masked read turns them into NaN
+# logits from the first attention output of the first FP8 layer (all-zero tokens). Strict: when the arm starts to
+# pass, the xfail has to go. The default carrier (separate_fp8) and the split pool do not alias.
+_ARM_PARAMS = [
+    pytest.param(
+        a,
+        marks=pytest.mark.xfail(
+            a == "fp8_u8_p0",
+            reason="uint8 carrier aliases the BF16 layers' bytes: NaN-pattern bytes in block 0 and recycled blocks",
+            strict=True,
+        ),
+    )
+    for a in ARMS
+    if a != "bf16"
+]
+
+
+@pytest.mark.parametrize("arm", _ARM_PARAMS)
 @pytest.mark.parametrize("chunk_name", CHUNK_PARAMS)
 def test_fp8_matches_bf16(tiny_checkpoint, arm, chunk_name):
     """FP8 global KV: logits stay near the BF16 logits for short and long prompts."""

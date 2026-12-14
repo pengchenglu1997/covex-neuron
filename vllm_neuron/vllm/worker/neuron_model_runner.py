@@ -732,11 +732,26 @@ def encoder_cache_item_rows(
     return rows[offsets < real[:, None]]
 
 
+_ALIAS_CARRIER_WARNED = False  # the alias-carrier warning is logged once per process
+
+
 # TODO: Inherit from LoRAModelRunnerMixin to support LoRA
 def _fp8_kv_carrier_mode() -> str:
     """Which carrier binds an FP8 layer that shares a buffer with BF16 layers.
 
-    ``uint8`` (default): a uint8 tensor over the same bytes that has its own storage
+    ``separate_fp8`` (default): an own zero-filled allocation, viewed as FP8 once at bind
+    time (outside the graph) and bound as a plain FP8 cache. With no BF16 bytes under it
+    there is no AOT dtype conflict to avoid, so the model needs no carrier: its graph
+    inputs are FP8, writes are FP8 scatters and reads need no bitcast. It costs one extra
+    buffer per FP8 layer that vLLM's block budget does not count (the split pool removes
+    that cost). The two modes that alias the BF16 layers' bytes, ``uint8`` and ``bf16``,
+    are kept only to compare: the FP8 layer then reads bytes that BF16 layers wrote (the
+    null block 0 gets padding writes of every layer, and a freed block keeps its last
+    owner's bytes), and the low byte of a BF16 value reads as inf or NaN under e4m3 once in
+    16, so the masked read gives NaN (CPU, tiny model: the first attention output of the FP8 layer
+    is NaN). They log a warning.
+
+    ``uint8``: a uint8 tensor over the same bytes that has its own storage
     object, so every graph input has one dtype per storage object and the model
     reinterprets it as FP8 with a same-width bitcast. ``bf16``: a BF16 view of the same
     bytes; the model narrows it to FP8 in the graph, which the device compiler rejects at
@@ -745,18 +760,24 @@ def _fp8_kv_carrier_mode() -> str:
     so no two graph inputs overlap at all. It costs one extra buffer per FP8 layer (not in
     vLLM's block budget) and is the fallback if the device shows that two mutated inputs
     over the same bytes do not both keep their writes (probe case q5_alias_pair_u8_bf16).
-    ``separate_fp8``: the same own allocation, viewed as FP8 once at bind time (outside
-    the graph), and bound as a plain FP8 cache. With no BF16 bytes under it there is no
-    AOT dtype conflict to avoid, so the model needs no carrier: its graph inputs are FP8,
-    writes are FP8 scatters and reads need no bitcast. On Neuron a uint8 scatter costs
-    far more per layer than a BF16 or FP8 one, which the uint8 carriers pay on every
-    write.
+    On Neuron a uint8 scatter costs far more per layer than a BF16 or FP8 one, which the
+    uint8 carriers pay on every write.
     """
-    mode = os.environ.get("VLLM_NEURON_FP8_KV_CARRIER", "uint8").strip().lower()
+    mode = os.environ.get("VLLM_NEURON_FP8_KV_CARRIER", "separate_fp8").strip().lower()
     if mode not in ("uint8", "bf16", "separate", "separate_fp8"):
         raise ValueError(
             f"VLLM_NEURON_FP8_KV_CARRIER={mode!r} is not a carrier. "
             "Use 'uint8', 'bf16', 'separate' or 'separate_fp8'."
+        )
+    global _ALIAS_CARRIER_WARNED
+    if mode in ("uint8", "bf16") and not _ALIAS_CARRIER_WARNED:
+        _ALIAS_CARRIER_WARNED = True
+        logger.warning(
+            "VLLM_NEURON_FP8_KV_CARRIER=%s binds the FP8 KV layers over the bytes of the BF16 "
+            "layers. The FP8 layer then reads bytes that BF16 layers wrote (null block 0, "
+            "recycled blocks); some of them are inf or NaN as FP8 and poison the attention "
+            "output. Use separate_fp8 (the default) or the split pool.",
+            mode,
         )
     return mode
 

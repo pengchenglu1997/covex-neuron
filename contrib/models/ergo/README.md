@@ -142,18 +142,19 @@ accepts FP8 only on the global layers, with the sliding-window layers kept in BF
 `--cp-kv-cache-interleave-size`, with Model Runner V2 and with speculative decoding.
 
 The FP8 global layers and the BF16 sliding layers use the same bytes of one buffer, and a compiled graph may not take
-two mutated inputs of different dtypes over one storage object. The runner therefore binds each FP8 layer as a `uint8`
-tensor over a second storage object of the same bytes (a DLPack alias), and the model bitcasts it to FP8 with a
-same-width view; no graph bitcasts a cache between widths. `VLLM_NEURON_FP8_KV_CARRIER=bf16` selects the earlier BF16
-carrier, which needs a width-changing bitcast of the cache and did not compile at 2,048 or more blocks on trn2. The
-uint8 layout is checked on CPU only. Two things need a device: whether a neuron tensor can be aliased this way (the
-runner stops with an error if not), and whether the compiled graph writes both inputs over the same bytes in place.
-The second is a real risk: AOTAutograd merges same-dtype views of one base into a single input but cannot merge the
-uint8 alias with the BF16 views, and a backend that writes each mutated input back as a whole tensor would lose one of
-the two writes (CPU `aot_eager` does; see `test_whole_tensor_write_back_loses_a_write_when_two_inputs_overlap`). Run the
-probe case `q5_alias_pair_u8_bf16` before serving. If it fails, `VLLM_NEURON_FP8_KV_CARRIER=separate` binds the FP8
-layers to their own uint8 allocation so no two inputs overlap; it costs one extra buffer per FP8 layer that vLLM's block
-budget does not count. An FP8 layer whose buffer no BF16 layer uses is bound directly, with no carrier.
+two mutated inputs of different dtypes over one storage object. The default, `VLLM_NEURON_FP8_KV_CARRIER=separate_fp8`, binds
+each FP8 layer to its own zero-filled FP8 allocation: no byte is shared with a BF16 layer, the graph inputs are plain FP8
+tensors, and it costs one extra buffer per FP8 layer that vLLM's block budget does not count (lower
+`--gpu-memory-utilization` to leave room; the split KV pool removes the extra buffer). `separate` is the same own
+allocation as a `uint8` tensor with a same-width bitcast in the graph.
+
+`uint8` and `bf16` alias the BF16 layers' bytes and are kept only for comparison (the server logs a warning). The FP8 layer
+then reads bytes that BF16 layers wrote: padding rows of every layer land in the null block 0, and a freed block keeps its
+last owner's bytes. As FP8 those bytes are often inf or NaN (the low byte of a BF16 value has exponent bits 1111 once in 16),
+and a masked read multiplies them by zero, which is still NaN. On CPU the tiny end-to-end arm `fp8_u8_p0` gives NaN logits
+from the first attention output of the first FP8 layer for this reason. `bf16` also needs a width-changing bitcast of the
+cache, which did not compile at 2,048 or more blocks on trn2. An FP8 layer whose buffer no BF16 layer uses is bound directly,
+with no carrier.
 
 ## Compatibility Matrix
 
