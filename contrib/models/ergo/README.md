@@ -179,6 +179,19 @@ CPU tests (no Neuron devices, no weights), from the repository root:
 VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ergo/test/unit -v
 ```
 
+`test_nki_sim_kernels.py` runs the real sliding-window and KV-parallel prefill kernels in the NKI CPU simulator against an
+exact numpy reference (needs the `nki` package; skipped without it). Its served-size cases (DCP group of 8, several chunks)
+take minutes and are marked `slow`; they are skipped unless `ERGO_RUN_SLOW=1` is set or `-m slow` is given. Two strict
+`xfail` tests pin known kernel findings; their reasons are in the test file.
+
+`test_k10_tail_buckets.py` runs the same kernels, and the routed-expert prefill kernel (`ergo_moe_cte_kernel`), at chunk
+sizes 512 and 1024 (the shapes of a smaller prefill graph for the last chunk of a prompt) with prior context 0 and > 0.
+`test_k10_birsim.py` and `test_nki_birsim.py` are the opt-in compile path (`ERGO_RUN_BIRSIM=1`, plus `ERGO_RUN_SLOW=1`):
+the kernels go through `neuronx-cc` for trn2 and run in BIRSim on the CPU. It needs `libarchive.so.13` on the library path
+(the package `libarchive13t64` on Ubuntu 26.04). Result today: attention for the global layers and the expert kernel
+lower and match at 512 and 1024; the sliding-window kernel lowers at 1024 and 2048 but not at 512 (strict `xfail`, reason
+in the file).
+
 The integration test serves the real checkpoint with the configuration above on a `trn2.48xlarge` and checks answers, a passkey
 and greedy determinism:
 
