@@ -1224,6 +1224,7 @@ class ErgoForCausalLM(nn.Module):
         )
 
         cache_config = get_current_vllm_config().cache_config
+        logged = False
         for layer in self.model.layers:
             attn = layer.self_attn
             # Only layers whose KV cache is quantized (the same rule as the runner's
@@ -1234,3 +1235,13 @@ class ErgoForCausalLM(nn.Module):
                 continue
             # The checkpoint has no KV scales; a calibrated loader would pass them here.
             attn.set_kv_cache_scales(1.0, 1.0, device)
+            if not logged:
+                # One line per process: the clamp is resolved at import from the platform target
+                # (240 on trn2, 448 on trn3), so the server log shows which one the writes use.
+                logger.info(
+                    "FP8 KV cache: write clamp max %s (trn2 legacy e4m3 needs 240), k/v scale %s/%s, "
+                    "UNSAFE_FP8FNCAST=%r",
+                    FP8_CLAMP_MAX, attn.k_scale_float, attn.v_scale_float,
+                    os.environ.get("UNSAFE_FP8FNCAST"),
+                )
+                logged = True

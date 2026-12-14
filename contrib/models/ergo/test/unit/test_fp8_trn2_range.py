@@ -152,3 +152,27 @@ def test_one_pass_write_is_not_safe_for_verify_rows():
     ErgoAttention._write_kv(a, k.unsqueeze(0), v.unsqueeze(0), _slots_at([6, 7]), BLOCK, False, False)
     ErgoAttention._write_kv(b, k.unsqueeze(0), v.unsqueeze(0), _slots_at([6, 7]), BLOCK, False, True)
     assert not torch.equal(a.k_cache.contiguous().view(torch.uint8), b.k_cache.contiguous().view(torch.uint8))
+
+
+def test_kv_scale_loader_logs_clamp_once_and_skips_bf16_layers(monkeypatch, caplog):
+    """The server log names the clamp the writes use (device check: 240 on trn2), once, FP8 layers only."""
+    import vllm.config as vllm_config
+
+    cache = types.SimpleNamespace(cache_dtype="fp8_e4m3", kv_cache_dtype_skip_layers=["sliding_window"])
+    monkeypatch.setattr(vllm_config, "get_current_vllm_config", lambda: types.SimpleNamespace(cache_config=cache))
+
+    def layer(idx, window):
+        a = ErgoAttention.__new__(ErgoAttention)
+        a.layer_idx, a.sliding_window = idx, window
+        a.k_scale = a.v_scale = a.k_dequant = a.v_dequant = None
+        a.k_scale_float = a.v_scale_float = 1.0
+        return types.SimpleNamespace(self_attn=a)
+
+    layers = [layer(0, 512), layer(1, None), layer(2, 512), layer(3, None)]
+    model = types.SimpleNamespace(model=types.SimpleNamespace(layers=layers))
+    with caplog.at_level("INFO", logger=ergo_model.logger.name):
+        ergo_model.ErgoForCausalLM._load_kv_cache_scales(model, torch.device("cpu"))
+    lines = [r.getMessage() for r in caplog.records if "FP8 KV cache: write clamp max" in r.getMessage()]
+    assert len(lines) == 1 and "clamp max" in lines[0]
+    assert layers[0].self_attn.k_scale is None and layers[2].self_attn.k_scale is None  # sliding stays BF16
+    assert layers[1].self_attn.k_scale is not None and layers[3].self_attn.k_scale is not None
