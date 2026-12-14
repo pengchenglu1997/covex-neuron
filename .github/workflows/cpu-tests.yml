@@ -1,0 +1,117 @@
+name: cpu-tests
+
+# CPU tests of the Ergo / scheduler work on every pull request. Both jobs call scripts/cpu-tests.sh, the one place that
+# lists the tests, so a local run, a device script and CI run the same set.
+#
+# What runs here (ubuntu-latest, no Neuron device, public packages only):
+#   lint   ruff (undefined names, syntax errors, unused imports) on the python files the pull request changes.
+#   tests  the CPU groups of scripts/cpu-tests.sh: ergo, fp8, sched, dspark, diag ("all"). A group whose test files do
+#          not exist in the checked-out tree is reported as SKIP in its summary line and does not fail the job.
+#   e2e    the tiny end-to-end FP8 test (marker "slow", minutes, NKI CPU simulator). Not on pull requests; start it by
+#          hand from the Actions tab (workflow_dispatch).
+#
+# What this does not show (needs a device; DEVICE_WORKFLOW.md gates T1 onward): device compilation, the numbers the
+# device kernels produce, speed, HBM.
+#
+# Packages: torch (CPU wheels, pytorch.org), vllm 0.32.0 from PyPI (its CUDA-only requirements are installed but unused;
+# the vllm-neuron platform plugin runs in VLLM_NEURON_CPU_MODE), nki, neuronx-cc, libtorch-neuronx-lite and nixl from
+# the public Neuron pip repository. The box's own venv has a vllm wheel built without CUDA; CI uses the PyPI one, so a
+# difference between the two is possible and is the first thing to check if a test passes locally and fails here.
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      e2e:
+        description: "Also run the tiny end-to-end FP8 test (slow)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.14"          # the box's venv runs 3.14
+  TORCH_CPU_INDEX: https://download.pytorch.org/whl/cpu
+  NEURON_INDEX: https://pip.repos.neuron.amazonaws.com
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install ruff==0.17.7
+      - name: ruff on the files this pull request changes
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CPU_TESTS_REQUIRE_RUFF: "1"
+        run: scripts/cpu-tests.sh lint --base "origin/$BASE_REF"
+
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/core.txt
+      - name: Install torch (CPU), vllm-neuron and the Ergo package
+        run: |
+          python -m pip install --upgrade pip
+          # torch first, from the CPU index, so that vllm's pin torch==2.13.0 is already met and no CUDA torch is pulled.
+          # torchcodec too: its PyPI build needs libnvrtc and fails to import on a machine without CUDA.
+          python -m pip install torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 torchcodec==0.17.0 --index-url "$TORCH_CPU_INDEX"
+          python -m pip install --extra-index-url "$NEURON_INDEX" -e .
+          python -m pip install -e contrib/models/ergo
+          python -m pip install "pytest<10" pytest-timeout
+          python -m pip list 2>/dev/null | grep -iE '^(vllm|vllm-neuron|torch|nki|neuronx-cc|libtorch-neuronx-lite|ergo-neuron|transformers|numpy) '
+      - name: CPU tests (all groups)
+        run: scripts/cpu-tests.sh all
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-tests-logs
+          path: /tmp/cpu-tests.*/*.log
+          if-no-files-found: ignore
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/core.txt
+      - name: Install torch (CPU), vllm-neuron and the Ergo package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 torchcodec==0.17.0 --index-url "$TORCH_CPU_INDEX"
+          python -m pip install --extra-index-url "$NEURON_INDEX" -e .
+          python -m pip install -e contrib/models/ergo
+          python -m pip install "pytest<10" pytest-timeout
+      - name: Tiny end-to-end FP8 test
+        run: scripts/cpu-tests.sh e2e
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-tests-e2e-logs
+          path: /tmp/cpu-tests.*/
+          if-no-files-found: ignore

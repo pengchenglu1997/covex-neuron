@@ -32,7 +32,9 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-P = 128          # partitions / PE rows
+from . import expert_fp8_dtype
+
+P = 128         # partitions / PE rows
 
 
 CT = 32          # PE column tile width (T <= 32 tokens per tile)
@@ -91,7 +93,8 @@ def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge
     QB = P // CT
     assert T <= CT and NQ <= QB and HQ % QB == 0 and HT % UP_G == 0
 
-    f8 = nl.float8_e4m3
+    f8 = expert_fp8_dtype(up_weight)  # e5m2 (default format) or legacy e4m3, as the tensor holds
+    assert expert_fp8_dtype(down_weight) == f8, "up and down weights must share one FP8 format"
     up_w = up_weight.view(f8)
     dn_w = down_weight.view(f8)
     out = nl.ndarray((n_shards, E, T, H), dtype=nl.float32, buffer=nl.shared_hbm)

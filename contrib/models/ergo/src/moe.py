@@ -7,7 +7,7 @@ Layout (TP world of W cores):
 * Router weights on every core; each core routes all tokens (fp32 maths).
 * Routed experts: expert parallel, ``E / W`` whole experts per core, so the
   per-expert RMSNorm (applied to each expert's output before the weighted sum)
-  needs nothing from other cores. Weights are FP8 (e4m3) plus one fp32 scale
+  needs nothing from other cores. Weights are FP8 (e5m2 by default, e4m3 on request) plus one fp32 scale
   per output row: the exact image of the MXFP4 checkpoint (``mxfp4.py``).
 * Shared expert: TP over its intermediate dim; returns a partial sum.
 
@@ -41,7 +41,7 @@ _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
 _TKG_MAX_T = 32
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
-from .mxfp4 import MAX_SHIFT, mxfp4_to_fp8_rows
+from .mxfp4 import expert_fp8_format, fp8_dtype, max_shift, mxfp4_to_fp8_rows
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +87,7 @@ def expert_ffn(
 ) -> torch.Tensor:
     """One expert on all tokens: ``rmsnorm(relu2(x Wu) Wd) * g``, fp32 ``[T, H]``.
 
-    ``up_w [H, I]`` / ``down_w [I, H]`` are FP8 with per-output-column scales
+    ``up_w [H, I]`` / ``down_w [I, H]`` are FP8 (e5m2 or e4m3, as the tensor holds) with per-output-column scales
     (powers of two, so scaling the bf16 product is exact).
     """
     h = (x @ up_w.to(x.dtype)) * up_s.to(x.dtype)
@@ -106,7 +106,7 @@ def _ep_rows(slice_obj, rank: int, n: int) -> torch.Tensor:
     return slice_obj[rank * n : (rank + 1) * n]
 
 
-def _expert_fp8_loader(n_local: int, stats: dict) -> SafetensorsWeightLoader:
+def _expert_fp8_loader(n_local: int, stats: dict, fmt: str) -> SafetensorsWeightLoader:
     """[blocks, scales] -> FP8 ``[n_local, in, out]`` (transposed for ``x @ W``)."""
 
     def transform(slices, rank):
@@ -114,7 +114,7 @@ def _expert_fp8_loader(n_local: int, stats: dict) -> SafetensorsWeightLoader:
         scales = _ep_rows(slices[1], rank, n_local)
         out = []
         for e in range(n_local):  # one expert at a time keeps host memory small
-            w, _, n_clamped = mxfp4_to_fp8_rows(blocks[e], scales[e])
+            w, _, n_clamped = mxfp4_to_fp8_rows(blocks[e], scales[e], fmt)
             stats["clamped"] = stats.get("clamped", 0) + n_clamped
             out.append(w.t().contiguous())
         return torch.stack(out)
@@ -122,12 +122,12 @@ def _expert_fp8_loader(n_local: int, stats: dict) -> SafetensorsWeightLoader:
     return SafetensorsWeightLoader(transform=transform)
 
 
-def _expert_scale_loader(n_local: int) -> SafetensorsWeightLoader:
-    """scales -> fp32 ``[n_local, out]`` row scale ``2 ** (max(s) - 5 - 127)``."""
+def _expert_scale_loader(n_local: int, fmt: str) -> SafetensorsWeightLoader:
+    """scales -> fp32 ``[n_local, out]`` row scale ``2 ** (max(s) - max_shift - 127)``."""
 
     def transform(slices, rank):
         s = _ep_rows(slices[0], rank, n_local).to(torch.int32)
-        S = s.amax(dim=-1) - MAX_SHIFT
+        S = s.amax(dim=-1) - max_shift(fmt)
         return torch.exp2((S - 127).to(torch.float32))
 
     return SafetensorsWeightLoader(transform=transform)
@@ -160,7 +160,8 @@ class ErgoMoE(nn.Module):
         self.eps = config.rms_norm_eps
         self.dtype = config.torch_dtype
         self.load_stats: dict = {}
-        fp8 = torch.float8_e4m3fn
+        self.expert_fp8 = fmt = expert_fp8_format()
+        fp8 = fp8_dtype(fmt)
 
         # Router: gate_kernel is stored (in, out) = [H, E].
         self.router_weight = nn.Parameter(torch.empty(H, E, dtype=self.dtype))
@@ -172,10 +173,10 @@ class ErgoMoE(nn.Module):
         self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
         self.down_scale = nn.Parameter(torch.empty(El, H, dtype=torch.float32))
         self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
-        set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats))
-        set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats))
-        set_weight_loader(self.up_scale, _expert_scale_loader(El))
-        set_weight_loader(self.down_scale, _expert_scale_loader(El))
+        set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats, fmt))
+        set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats, fmt))
+        set_weight_loader(self.up_scale, _expert_scale_loader(El, fmt))
+        set_weight_loader(self.down_scale, _expert_scale_loader(El, fmt))
         set_weight_loader(self.expert_norm, _ep_loader(El, torch.float32))
 
         # Shared expert: stored (in, out); TP over the intermediate dim.

@@ -11,7 +11,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `config.py` | `ErgoHFConfig` (registers `model_type: ergo`, keeps the MXFP4 `quantization_config` away from vLLM) and the model's `ErgoConfig` |
 | `model.py` | Attention, dense MLP, decoder layers, KV-cache spec and binding, weight loading and the optional converted-weight cache |
 | `moe.py` | Router, expert-parallel routed experts, shared expert; picks the kernel or the torch reference path |
-| `mxfp4.py` | Exact MXFP4 → FP8 + per-row scale conversion |
+| `mxfp4.py` | MXFP4 → FP8 (e5m2, or e4m3 with `VLLM_NEURON_ERGO_EXPERT_FP8=e4m3`) + per-row scale conversion; exact for e5m2 |
 | `kernels/moe_cte.py` | NKI block-sparse prefill MoE (nkilib's blockwise kernel with two Ergo hooks: ungated ReLU², per-expert RMSNorm) |
 | `kernels/moe_tkg.py` | NKI decode MoE: one loop over the busy experts, FP8 weights read directly |
 

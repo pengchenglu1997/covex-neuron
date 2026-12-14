@@ -51,11 +51,12 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import ErgoConfig
 from .moe import ErgoMoE, relu2
+from .mxfp4 import expert_fp8_format
 
 logger = logging.getLogger(__name__)
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-_SHARD_LAYOUT = 1  # bump when a weight loader changes its output
+_SHARD_LAYOUT = 2  # bump when a weight loader changes its output
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
 # Global-layer prefill with a packed FP8 KV cache. On trn2 the KV-parallel segmented
 # kernel's packed-FP8 read gave a degenerate first token for every prompt past the
@@ -1146,14 +1147,15 @@ class ErgoForCausalLM(nn.Module):
 
     def _shard_cache_path(self, checkpoint_path: str) -> str | None:
         """Per-rank cache of converted weights (MXFP4->FP8 done once), opt-in
-        via VLLM_NEURON_ERGO_SHARD_CACHE=<dir>. Keyed by the checkpoint, so
-        another checkpoint never loads these. Bump _SHARD_LAYOUT when a loader
+        via VLLM_NEURON_ERGO_SHARD_CACHE=<dir>. Keyed by the checkpoint and the
+        expert FP8 format (VLLM_NEURON_ERGO_EXPERT_FP8), so another checkpoint
+        or format never loads these. Bump _SHARD_LAYOUT when a loader
         changes what it produces."""
         root = os.environ.get("VLLM_NEURON_ERGO_SHARD_CACHE")
         if not root:
             return None
         tag = (
-            f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}"
+            f"tp{self.world_size}_L{len(self.model.layers)}_v{_SHARD_LAYOUT}_{expert_fp8_format()}"
             f"_{_checkpoint_fingerprint(checkpoint_path)}"
         )
         return os.path.join(root, tag, f"rank{self.rank:02d}.safetensors")
@@ -1176,8 +1178,8 @@ class ErgoForCausalLM(nn.Module):
             )
             if flushed:
                 logger.info(
-                    "[ergo] rank %d: set %d MXFP4 blocks to zero (scale more than 13 binades below "
-                    "their row's largest; see mxfp4.py)", self.rank, flushed,
+                    "[ergo] rank %d: set %d MXFP4 blocks to zero (e4m3 experts: scale more than 13 binades "
+                    "below their row's largest; see mxfp4.py)", self.rank, flushed,
                 )
             if cached:
                 os.makedirs(os.path.dirname(cached), exist_ok=True)

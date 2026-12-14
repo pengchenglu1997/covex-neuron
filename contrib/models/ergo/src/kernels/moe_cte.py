@@ -39,6 +39,8 @@ from nkilib.core.moe.moe_cte.moe_cte_utils import (
 )
 from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
+from . import expert_fp8_dtype
+
 # Set while an Ergo kernel is traced: {"norm": HBM [E, H] fp32, "eps": float}.
 _ctx: dict = {}
 _orig_load_up = _K.load_gate_up_proj_weights_shard_intermediate
@@ -151,10 +153,11 @@ def ergo_moe_cte_kernel(
     T, H = hidden_states.shape
     E, I, _ = down_weight.shape
     N = token_position_to_id.shape[0] // block_size
-    # Trn2 engines take legacy e4m3, not OCP e4m3fn; same bits below 240
-    # (Ergo's FP8 rows stay <= 192).
-    up_weight = up_weight.view(nl.float8_e4m3)
-    down_weight = down_weight.view(nl.float8_e4m3)
+    # e5m2 weights stay e5m2; e4m3fn ones are read as Trn2's legacy e4m3 (same bits below 240).
+    f8 = expert_fp8_dtype(up_weight)
+    assert expert_fp8_dtype(down_weight) == f8, "up and down weights must share one FP8 format"
+    up_weight = up_weight.view(f8)
+    down_weight = down_weight.view(f8)
     shard = nl.program_id(axis=0)
     dims = _K.DimensionSizes(T=T, H=H, B=block_size, E=E, N=N, I_TP=I)
     dims.derive_all_dims()
