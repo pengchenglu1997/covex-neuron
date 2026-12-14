@@ -2686,11 +2686,24 @@ class NeuronPlatform(Platform):
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         extra = kv_config.kv_connector_extra_config or {}
         if _requested_xfer_mode(extra) == "async":
-            raise ValueError(
-                f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
-                'supports xfer_mode "sync" only; got "async". Set "xfer_mode" to '
-                '"sync" or "auto" in kv_connector_extra_config'
-            )
+            # The explicit async mode is covered next to its own conditions (design doc,
+            # "Async copies under DCP"): its copies wait on the readback of async
+            # outputs, which exist only with async scheduling, and the draft graph of
+            # speculative decoding is not counted by the readback gate.
+            scheduler_config = getattr(vllm_config, "scheduler_config", None)
+            if getattr(scheduler_config, "async_scheduling", None) is False:
+                raise ValueError(
+                    f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
+                    'in "async" mode needs async scheduling. Drop --no-async-scheduling, '
+                    'or set "xfer_mode" to "sync" in kv_connector_extra_config'
+                )
+            if getattr(vllm_config, "speculative_config", None) is not None:
+                raise ValueError(
+                    f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
+                    'in "async" mode does not support speculative decoding. Set '
+                    '"xfer_mode" to "sync" in kv_connector_extra_config, or disable '
+                    "speculative decoding"
+                )
         if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
             raise ValueError(
                 "CPU KV offloading with DCP stores one KV block per chunk; remove "
@@ -3073,11 +3086,13 @@ class NeuronPlatform(Platform):
             return
         from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
             resolve_xfer_mode,
+            validate_batched_copy,
         )
 
         for extra in extras:
             mode, reason = resolve_xfer_mode(vllm_config, extra)
             extra["xfer_mode"] = mode
+            validate_batched_copy(vllm_config, extra, mode)
             logger.info(
                 "Neuron platform: CPU KV offloading copies in %s mode (%s). "
                 'Set "xfer_mode" to "sync" or "async" in kv_connector_extra_config '

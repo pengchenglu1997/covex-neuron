@@ -44,7 +44,7 @@ The smallest version that can show a gain:
 
 | Item | Covered by the first version |
 | --- | --- |
-| Copy mode | `sync` only. `async` stays refused under DCP |
+| Copy mode | `sync` by default. `batched_copy` (sync, one job per call) and an explicit `xfer_mode: async` are accepted, behind switches that are off until a device has run them ("Batched copies and async mode under DCP") |
 | Chunk | One KV block (`blocks_per_chunk` 1), as today |
 | KV dtype | Any: the copy moves bytes. BF16 is the first device target |
 | FP8 global plus BF16 sliding (carrier layout) | Designed here, covered by CPU tests, device run after the FP8 branch lands |
@@ -361,7 +361,7 @@ What the FP8 branch changes for this design:
 | # | File | Function or place | Change |
 | --- | --- | --- | --- |
 | C1 | `vllm_neuron/vllm/platform.py` | `_validate_dcp_config` | Accept `NeuronOffloadingConnector` next to `NeuronNixlConnector` when the covered conditions hold (below). The message for every other connector says what is accepted |
-| C2 | `vllm_neuron/vllm/platform.py` | `_resolve_neuron_offload_xfer_mode`, `resolve_xfer_mode` | With DCP, `auto` resolves to `sync` and says so; an explicit `async` is refused |
+| C2 | `vllm_neuron/vllm/platform.py` | `_resolve_neuron_offload_xfer_mode`, `resolve_xfer_mode` | With DCP, `auto` resolves to `sync` and says so; an explicit `async` is kept, and refused without async scheduling or with speculative decoding. `batched_copy` is refused where the transfer ops or the lock limit are missing |
 | C3 | `neuron_offloading_connector.py` | `NeuronOffloadingConnector.__init__` (scheduler role) | `config._replace(dcp_world_size=1)` when no offloaded group is DCP-sharded and non-full-attention |
 | C4 | `neuron_offloading_connector.py` | `NeuronOffloadingConnector.get_num_new_matched_tokens` | The aligned re-lookup loop replaces the 32-token cap |
 | C5 | `neuron_offloading_connector.py` | `NeuronOffloadingConnectorWorker.register_kv_caches` | Under DCP, check each offloaded group: `tokens_per_block == block_size x dcp` for a sharded group, `== block_size` otherwise; refuse a DCP-sharded sliding group; log the DCP size and the chunk bytes |
@@ -506,6 +506,89 @@ aligned boundary and then runs to the end with drafts. These tests use vLLM's
 scheduler and the real host manager; they do not run the DSpark drafter, the verify
 kernels or a device copy.
 
+## Batched copies and async mode under DCP
+
+Branch `offload-async` (2026-12-14). Both features sit behind switches that default
+to the path above, and neither has run on a device.
+
+### Batched copies (`"batched_copy": true`, sync mode)
+
+The default sync path issues one `Tensor.copy_` per run of device-contiguous blocks
+and region, so a hit on fragmented device blocks costs about one call per block and
+region. The batched path submits one job per `start_kv_transfers` call through
+`torch.ops.neuron.async_tensor_transfer_offload` or `_prefetch` (all groups and
+regions, with block-id lists on both sides) and polls `async_tensor_transfer_finish`
+on the step thread. It is the one primitive that takes block-id lists without
+tracing a graph; a device-side gather would add graphs, which costs HBM, and `copy_`
+on views of device buffers is a known hazard. The host-side effect is the same as
+the default path (byte-identical pages, tested in BF16 and the FP8 carrier layout
+with contiguous, scattered and staged plans).
+
+What it changes: calls per job fall from `blocks x regions` to 1. What it does not
+change: the library still issues one DMA per pair of blocks that are not
+consecutive on both sides, so `dmas` stays near `blocks x regions` when the device
+blocks are scattered. Whether one call of many DMAs is cheaper than many calls is
+the question of device checklist step 3.
+
+It page-locks the host tier (the library reads host memory by DMA), so it needs the
+same lock limit as async mode, and it is refused at start-up without the ops or
+without the limit. Options: `batched_copy` (default false),
+`batched_copy_timeout_s` (default 30; a job that does not finish raises and stops
+the worker), `async_staging_bytes` (arena, default 128 MiB here). A job whose DMAs
+fail is copied by the default path afterwards (all DMAs have ended first); a job
+whose end cannot be observed stops the worker, since the state of its blocks is
+unknown. Both directions first wait for the model's pending KV writers.
+
+### Async mode under DCP (`"xfer_mode": "async"`)
+
+The async mode of the connector (transfer thread, readback gate, staging arena,
+flush) is unchanged. Under DCP:
+
+- `auto` still resolves to `sync`: the async mode is an explicit opt-in until a
+  device has run it. An explicit `async` is accepted when async scheduling is on and
+  there is no speculative decoding (and the executor and lock limit conditions of the
+  non-DCP case hold).
+- Each rank copies its own pages by block id behind the readback gate of its own
+  graphs. Ranks do not talk to each other. For the scheduler, a transfer is complete
+  when every rank has reported it: upstream's `completed_jobs` counts per worker and
+  the scheduler retires a job at `world_size`, and `KVOutputAggregator` counts
+  `finished_recving` per request across ranks. A request waits for its load until
+  every rank has the bytes, and a stored key is not a hit until every rank has
+  stored.
+- Order: a load finishes before the request's prefill reads its blocks (the request
+  stays in WAITING_FOR_REMOTE_KVS until all ranks report it); a store reads its
+  blocks before the allocator reuses them (the scheduler's flush list makes the
+  worker wait for the jobs that hold them, then the next step may overwrite); an abort
+  while a load is in flight keeps the blocks until the load ends (upstream
+  `delay_free_blocks`); a failed or unobservable transfer on one rank is reported as
+  a failed receive for the request, its blocks are quarantined if the end was not
+  observed, and the request recomputes (policy `recompute`).
+
+### CPU tests of this branch
+
+All run against a stand-in for the four transfer ops (`cpu_transfer_ops.py`), which
+exists only in `VLLM_NEURON_CPU_MODE` and only where the real ops are missing. It
+copies in the order a DMA queue would, lets a test hold, slow, fail or hide the end
+of one rank's transfers, and counts the DMAs by the library's merge rule as read
+from its documentation strings. It shows the connector's logic; it does not show the
+library.
+
+- `test_offloading_batched_copy.py`: byte identity against the default path, call
+  counts, fallback, fatal cases, fence.
+- `test_offloading_async_worker.py`: the async worker on 8 DCP ranks: byte identity,
+  one submit per job, readback gate (output index and graph count), flush, deadlines,
+  failures, `verify`.
+- `test_offloading_async_cluster.py`: upstream's real scheduler over real workers on
+  every rank of a tiny DCP geometry, with an oracle that derives every KV byte from
+  (token, position, layer, K or V) and checks the blocks a step reads. Scenarios:
+  load before read with slow DMAs; load done on one rank only; store done on one
+  rank only; reuse of a block whose store is in flight (flush); abort during a load;
+  preemption; failed load or store on one rank; a load whose end cannot be
+  observed. Each ordering guard has a control that removes the guard (a lying
+  completion report, one rank counted for all, a `wait` that does nothing, an abort
+  that frees at once) and must make the oracle fail.
+- The tiny end-to-end test runs the real engine in sync, batched and async modes.
+
 ## Copy log
 
 The device bandwidth probe (checklist step 3) reads its numbers from the worker log
@@ -516,13 +599,17 @@ worker writes one info line when a step has copied something, at the end of
 
 ```text
 kv-offload step=<n> rows=<scheduled requests> decode_rows=<of them past their prompt>
-  load: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
-  store: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  load: jobs=.. blocks=.. calls=.. dmas=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  store: jobs=.. blocks=.. calls=.. dmas=.. MiB=.. ms=.. MiB_s=.. ms_block=..
   drain_ms=.. hook_ms=.. decode_stall_ms=..
 ```
 
 - `calls` are device copy calls (one per run of device-contiguous blocks, per
-  region); `blocks` are block ids copied (all regions of a block count once);
+  region, in the default sync mode; one per job when `batched_copy` or async mode
+  submits the job through the transfer ops). `dmas` is the number of DMA
+  operations the transfer library reports for the job (the library merges pairs that
+  are consecutive on both sides); in the default mode, which has no such count, it
+  equals `calls`; `blocks` are block ids copied (all regions of a block count once);
   `ms_block` is the copy time per block, the "per page" cost of the replay.
 - `ms` is the time of the copies themselves. `MiB_s` is per rank, not summed.
 - `hook_ms` is how long the step's connector hooks held the engine thread
@@ -537,7 +624,8 @@ kv-offload step=<n> rows=<scheduled requests> decode_rows=<of them past their pr
 - Once a minute, while copies happen, a `kv-offload totals` line gives the same
   fields summed over the run.
 - Async-mode copies run on the transfer thread; they are counted in the step that
-  reaped them, with the DMA op count as `calls`, and their `ms` is not a stall.
+  reaped them, with `calls` 1 per job and the DMA op count as `dmas`, and their `ms`
+  is not a stall.
 - Cost: two `perf_counter` reads per hook and one lock per job; no line on a step
   without copies.
 
@@ -555,7 +643,8 @@ kv-offload step=<n> rows=<scheduled requests> decode_rows=<of them past their pr
 3. Sizing. See "Host budget"; the check is test T2.
 4. Sync-mode stall. Every step that copies drains the in-flight output. A 125K
    hit is up to 17 thousand copy calls per rank on the step thread. The first
-   version measures it; `async` under DCP is a follow-up.
+   version measures it. `batched_copy` and `async` under DCP exist behind switches
+   ("Batched copies and async mode under DCP"); which one wins is a device result.
 5. 8x host duplication of sliding tails. Accepted in the first version.
 6. The upstream test suite for the offloading scheduler has no case with a
    non-sharded sliding group under DCP, so C3 and C4 carry the only coverage of
@@ -621,10 +710,13 @@ T4. Platform (`test_offloading_dcp_platform.py`)
 
 - `_validate_dcp_config`: accepts `NeuronOffloadingConnector` with the covered
   conditions, and `NeuronNixlConnector` as before. Each refusal of C1 raises with
-  its own message: `MultiConnector`, async, `blocks_per_chunk` 2, `canonical_layout`,
-  PP 2, DP 2, a connector that is neither.
+  its own message: `MultiConnector`, async without async scheduling, async with
+  speculative decoding, `blocks_per_chunk` 2, `canonical_layout`, PP 2, DP 2, a
+  connector that is neither.
 - `resolve_xfer_mode` with DCP: `auto` gives `sync` and the reason names DCP;
-  `async` is refused.
+  an explicit `async` is kept (`resolve_xfer_mode` returns `async`, `requested`).
+- `batched_copy` is refused where the ops are missing or the lock limit is below the
+  tier, and ignored where it means nothing (off, or async mode).
 - DCP 1 is unchanged: the existing offloading tests still pass.
 
 Not coverable on the CPU: DMA ordering, the drain, the copy rates and byte
@@ -645,7 +737,8 @@ comparison of the cold run and the host-hit run.
 7. C7: the documents and indexes.
 8. Device bring-up outside this branch: `verify` on, the re-send experiment of
    the feasibility note, greedy equality, stall of running decodes.
-9. Follow-ups after the first A/B: async mode under DCP, the FP8 layout on the
+9. Follow-ups after the first A/B: the device run of async mode under DCP and of
+   `batched_copy` (built, CPU-tested, off), the FP8 layout on the
    device, a host tier shared by the DCP ranks for sliding tails.
 
 ## Status
@@ -690,7 +783,7 @@ Date: 2026-12-12. Branch `feat/host-kv-offload-dcp`, based on
   `cache_config.block_size`, which the engine core sets to the smallest group
   block size (16 in the FP8 layout).
 - Every uncovered combination is refused at start-up with its own error: async
-  mode, `blocks_per_chunk` other than 1, `canonical_layout`, pipeline
+  mode without async scheduling or with speculative decoding, `blocks_per_chunk` other than 1, `canonical_layout`, pipeline
   parallelism, prefill context parallelism, vLLM data parallelism,
   `MultiConnector`, and a DCP-sharded sliding group.
 - The branch merged with `exp/fp8-global-kv-032` (one conflict, in
@@ -724,13 +817,30 @@ sends six other prompts, and sends it a fourth time.
   It is skipped when `VLLM_NEURON_CPU_MODE=1`. The copies are plain torch
   `copy_` calls and run on CPU tensors.
 - What this does not show: the device copy path (DMA, drain ordering), the FP8
-  carrier, async mode.
+  carrier. (Async mode: see "Async offload branch" below.)
+
+### Async offload branch (`offload-async`, 2026-12-14)
+
+See "Batched copies and async mode under DCP". CPU results (stand-in ops, memory
+copies): `test/unit/vllm -k offloading` 319 passed, 1 skipped (199 on O1
+preparation); `test/unit/core` plus `test/unit/vllm` 528 passed, 1 skipped; the
+three new test files repeat with 113 passed, 1 skipped. Tiny end-to-end, 3 passed per
+mode: sync, batched and async arms all give 448 cached tokens on the fourth send and
+the same tokens. Sync and batched give bitwise equal logits; the async arm returned no
+logprobs and compares tokens, with `verify` on. The 8-block load of that test is
+`calls=32 dmas=32` in sync, `calls=1 dmas=32` batched and async. What a device must still show: the real ops' ordering, DMA merging and
+error reporting; the cost of a job with scattered blocks against many `copy_` calls;
+async mode under DCP with every rank reading its own outputs back (the readback gate
+is per process); `note_graph_submit` coverage of the DCP segmented-prefill graphs;
+step stall; the lock limits of a 64-rank host.
 
 ### Not tested
 
 - The device copy path: DMA ordering, the drain before a copy, copy rates.
-- Failure, preemption and partial rank completion while a copy job is in flight;
-  a deferred store, and a sliding tail whose blocks are freed before its store.
+- Failure, preemption and partial rank completion while a copy job is in flight
+  are covered on the CPU only through a stand-in for the transfer ops (async branch
+  below); the real library's ordering, merging and error reporting are not.
+  A sliding tail whose blocks are freed before its store is covered the same way.
 - The FP8 carrier layout as the real runner builds it (the tests use a
   fake layout with the same ratios), and the real stripe and slot ownership.
 - The `--kv-offloading-size` redirect end to end (the platform tests call
@@ -753,11 +863,15 @@ the next step.
    in BF16 and in the FP8 layout.
 3. Bandwidth probe. Time a store and a load of a known number of blocks per rank
    (for example 1,024 global blocks and the matching sliding tails) with
-   `verify` off. Read it from the `kv-offload step=` lines ("Copy log"): `MiB_s`,
-   `ms_block` and `calls` per direction, and `hook_ms` for the step. Report bytes per
-   second per rank and in total, and the per-block call rate. A 125K hit is up to 17 thousand copy calls per rank, so
-   the probe decides whether sync mode can show a gain or whether batched copies
-   are needed first.
+   `verify` off, three times: default sync, `"batched_copy": true`, and
+   `"xfer_mode": "async"`. Read it from the `kv-offload step=` lines ("Copy log"):
+   `MiB_s`, `ms_block`, `calls` and `dmas` per direction, and `hook_ms` for the step.
+   Report bytes per second per rank and in total, and per mode the calls and the DMAs per
+   block. A 125K hit is up to 17 thousand copy calls per rank in the default mode and
+   one call per job when batched; the DMA count does not fall when the device blocks are
+   scattered, so only this probe shows whether one call of many DMAs costs less than
+   many calls ("Batched copies and async mode under DCP"). The probe also decides
+   whether the default may change.
 4. Byte-identity cycle with `"verify": true` and `"verify_host_hash": true`:
    1. Send a 4,096-token prompt (prefill).
    2. Evict it from HBM: send enough other prompts to push it out of the

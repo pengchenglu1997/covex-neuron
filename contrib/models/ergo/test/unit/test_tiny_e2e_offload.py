@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU end-to-end test of the host KV tier (CPU KV offloading with DCP, sync mode) through the real vLLM engine.
+"""CPU end-to-end test of the host KV tier (CPU KV offloading with DCP) through the real vLLM engine, in the sync,
+batched-sync and async copy modes (ERGO_E2E_OFFLOAD_MODES, default all three).
 
 The tiny random-weight Ergo of ``ergo_tiny_ckpt`` (4 layers, TP 2, DCP 2 on the global layers, sliding window 32,
 block 32, so a global block spans 64 tokens) runs with a very small HBM pool and the offloading connector:
@@ -46,7 +47,10 @@ PROMPT_LEN = 484  # three chunks and a tail
 HOST_BYTES = 256 << 20
 
 
-def _flow(ckpt: str, offload: bool) -> dict:
+MODES = [m for m in os.environ.get("ERGO_E2E_OFFLOAD_MODES", "sync,batched,async").split(",") if m]
+
+
+def _flow(ckpt: str, offload: bool, mode: str = "sync") -> dict:
     from vllm import LLM, SamplingParams
     from vllm.config import KVTransferConfig
 
@@ -62,6 +66,11 @@ def _flow(ckpt: str, offload: bool) -> dict:
         "on_device_sampling_config": {"all_greedy": True},
     }
     kwargs = {}
+    extra = {"xfer_mode": "async" if mode == "async" else "sync"}
+    if mode == "batched":
+        extra["batched_copy"] = True
+    if mode in ("batched", "async"):
+        extra["async_staging_bytes"] = 8 << 20  # the CPU stand-in ops copy through it; keep the arena small
     if offload:
         kwargs["kv_transfer_config"] = KVTransferConfig(
             kv_connector="OffloadingConnector",
@@ -69,7 +78,7 @@ def _flow(ckpt: str, offload: bool) -> dict:
             kv_load_failure_policy="recompute",
             kv_connector_extra_config={
                 "cpu_bytes_to_use": HOST_BYTES,
-                "xfer_mode": "sync",
+                **extra,
                 "verify": True,
                 "verify_host_hash": True,
             },
@@ -86,7 +95,9 @@ def _flow(ckpt: str, offload: bool) -> dict:
             model=ckpt,
             dtype="bfloat16",
             max_num_seqs=4,
-            max_model_len=2048,
+            # Async scheduling holds one more step's blocks, so the 40-block pool fits one request of 1856
+            # tokens only (the engine's own estimate); the kernel wants a multiple of the segment size, 512.
+            max_model_len=1536 if mode == "async" else 2048,
             max_num_batched_tokens=CHUNK,
             block_size=e2e.BLOCK,
             tensor_parallel_size=e2e.TP,
@@ -101,7 +112,7 @@ def _flow(ckpt: str, offload: bool) -> dict:
             num_gpu_blocks_override=POOL_BLOCKS,
             max_logprobs=-1,
             logprobs_mode="raw_logits",
-            async_scheduling=False,
+            async_scheduling=(mode == "async"),
             disable_log_stats=False,
             additional_config={"neuron_config": neuron_config},
             **kwargs,
@@ -115,9 +126,18 @@ def _flow(ckpt: str, offload: bool) -> dict:
                     ),
                 )[0]
                 c = out.outputs[0]
-                logits = torch.stack(
-                    [torch.tensor([lp[i].logprob for i in range(e2e.VOCAB)], dtype=torch.float32) for lp in c.logprobs]
+                print(f"[offload={offload}] {label}: finish={c.finish_reason} n_tokens={len(c.token_ids)} "
+                      f"n_logprobs={len(c.logprobs or [])}", flush=True)
+                # With async scheduling the runner returns no logprobs (seen: 0 of 6): the async arm compares
+                # tokens and cached lengths only, and `verify` compares every copied block byte for byte.
+                logits = (
+                    torch.stack(
+                        [torch.tensor([lp[i].logprob for i in range(e2e.VOCAB)], dtype=torch.float32) for lp in c.logprobs]
+                    )
+                    if c.logprobs
+                    else None
                 )
+                assert logits is not None or mode == "async", "no logprobs outside the async arm"
                 res[label] = {"tokens": list(c.token_ids), "logits": logits, "cached": out.num_cached_tokens}
                 print(f"[offload={offload}] {label}: prompt={name} cached={out.num_cached_tokens} tokens={list(c.token_ids)}",
                       flush=True)
@@ -136,12 +156,21 @@ def _flow(ckpt: str, offload: bool) -> dict:
 
 
 @pytest.fixture(scope="module")
-def flows(tmp_path_factory):
-    ckpt = e2e.make_tiny_checkpoint(str(tmp_path_factory.mktemp("tiny_ergo_offload")))
-    control = _flow(ckpt, offload=False)
-    host = _flow(ckpt, offload=True)
+def ckpt(tmp_path_factory):
+    return e2e.make_tiny_checkpoint(str(tmp_path_factory.mktemp("tiny_ergo_offload")))
+
+
+@pytest.fixture(scope="module")
+def control_flow(ckpt):
+    return _flow(ckpt, offload=False)
+
+
+@pytest.fixture(scope="module", params=MODES)
+def flows(request, ckpt, control_flow):
+    control = control_flow
+    host = _flow(ckpt, offload=True, mode=request.param)
     os.makedirs(e2e.OUT, exist_ok=True)
-    with open(os.path.join(e2e.OUT, "offload_flows.json"), "w") as f:
+    with open(os.path.join(e2e.OUT, f"offload_flows_{request.param}.json"), "w") as f:
         json.dump(
             {
                 k: {lab: {"cached": r["cached"], "tokens": r["tokens"]} for lab, r in v.items() if not lab.startswith("_")}
@@ -171,14 +200,18 @@ def test_host_hit_after_eviction_is_bitwise_the_hbm_hit(flows):
     assert back["cached"] % 64 == 0, f"host hit {back['cached']} is not a multiple of dcp*block = 64"
     assert back["cached"] == hbm["cached"], (back["cached"], hbm["cached"])
     assert back["tokens"] == hbm["tokens"]
-    assert torch.equal(back["logits"], hbm["logits"]), (
-        f"max abs diff {(back['logits'] - hbm['logits']).abs().max().item()}"
-    )
+    if hbm["logits"] is not None:
+        assert torch.equal(back["logits"], hbm["logits"]), (
+            f"max abs diff {(back['logits'] - hbm['logits']).abs().max().item()}"
+        )
 
 
 def test_host_run_is_close_to_the_cold_run(flows):
     _, host = flows
     cold, back = host["cold"], host["after_eviction"]
+    if cold["logits"] is None:
+        assert cold["tokens"] == back["tokens"]
+        return
     scale = cold["logits"].abs().max().item()
     rel = (cold["logits"][0] - back["logits"][0]).abs().max().item() / scale
     print(f"cold vs host-hit, step 0: rel_linf={rel:.5f}, same tokens={cold['tokens'] == back['tokens']}")

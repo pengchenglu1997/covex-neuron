@@ -129,11 +129,11 @@ process that starts the engines:
   [Host memory checks](#host-memory-checks)). With several API servers, only
   the launcher runs this check.
 - The DCP check runs after the redirect. CPU offloading is covered with
-  decode-context parallelism in sync mode, one KV block per chunk, and no
+  decode-context parallelism in sync mode (async only when asked for), one KV block per chunk, and no
   pipeline parallelism, prefill context parallelism or vLLM data parallelism
   (see [DCP](#decode-context-parallelism)). A server that sets anything else with DCP is
   refused, with a message for each case. `auto` resolves to `sync` under DCP, and
-  `async` is refused.
+  an explicit `async` is kept (it needs async scheduling and no speculative decoding).
 
 ## KV cache registration
 
@@ -292,6 +292,15 @@ A copy moves each run of blocks that are consecutive on the device in one
 `Tensor.copy_` call, through the staging buffer. The bandwidth of a copy depends
 on its size: about 0.6 GiB/s for one 8 KiB block, and about 12.5 GiB/s for
 4 MiB.
+
+With `"batched_copy": true` in `kv_connector_extra_config`, sync mode submits one
+job per step through the same transfer ops as async mode and polls it to the end on
+the step thread. A step that copies then makes one call per job instead of one per
+run of blocks and region. The library still issues one DMA per pair of blocks that
+is not consecutive on both sides. The mode page-locks the host tier and a
+`async_staging_bytes` arena (128 MiB by default), so it needs the transfer ops and
+the lock limit of async mode, and the platform refuses it without them. It is off
+by default. See [DCP design](cpu-kv-offloading-dcp.md#batched-copies-and-async-mode-under-dcp).
 
 ### Async mode
 

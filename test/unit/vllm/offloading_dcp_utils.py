@@ -200,6 +200,7 @@ def make_vllm_config(
     cpu_bytes_to_use: int = 4 << 20,
     max_model_len: int = 4096,
     max_num_batched_tokens: int = 2048,
+    backend: str | None = None,
 ):
     """A real ``VllmConfig`` of a small model, set to DCP and the offloading connector.
 
@@ -259,6 +260,9 @@ def make_vllm_config(
     parallel_config.decode_context_parallel_size = geometry.dcp
     parallel_config.tensor_parallel_size = world_size
     parallel_config.world_size = world_size
+    if backend is not None:
+        # The platform picks "uni" on a CPU host; the async mode checks for mp.
+        parallel_config.distributed_executor_backend = backend
     return vllm_config
 
 
@@ -344,6 +348,7 @@ def make_ranks(
     count: int | None = None,
     extra: dict | None = None,
     fill: bool = True,
+    backend: str | None = None,
 ) -> list[Rank]:
     """Register ``count`` (default ``dcp``) workers, each with its own device buffers."""
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -352,7 +357,7 @@ def make_ranks(
         NeuronOffloadingConnector,
     )
 
-    vllm_config = make_vllm_config(geometry, extra=extra)
+    vllm_config = make_vllm_config(geometry, extra=extra, backend=backend)
     ranks = []
     for index in range(geometry.dcp if count is None else count):  # one rank each
         connector = NeuronOffloadingConnector(
