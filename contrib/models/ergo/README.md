@@ -161,6 +161,7 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
 | `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive; only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 | `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |
+| `VLLM_NEURON_SPEC_STEP_TIMING` | unset (off) | A path prefix: each worker appends one JSON line per model step to `<prefix>.<pid>.jsonl` with the step's time split in milliseconds (`gap`, `verify`, `sample`, `draft`, `ring_clear`, `host`, `total`; field meanings in `vllm_neuron/vllm/spec_decode/step_timing.py`). It waits for the device at the end of each timed part, so a step is a little slower: for diagnosis, not for timed runs |
 
 ## Compatibility Matrix
 

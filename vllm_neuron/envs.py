@@ -134,6 +134,10 @@ if TYPE_CHECKING:
     # every N spec-decode steps; 0 = off. Reads the sampler output on the host
     # every step while on: for diagnosis, not for timed runs.
     VLLM_NEURON_SPEC_STATS_EVERY: int = 0
+    # Path prefix: each worker appends one JSON line per model step (the time split
+    # of the step: scheduler gap, target call, sampling, drafter, ring clear, host)
+    # to <prefix>.<pid>.jsonl. Empty = off. See vllm_neuron/vllm/spec_decode/step_timing.py.
+    VLLM_NEURON_SPEC_STEP_TIMING: str = ""
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -362,6 +366,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_SPEC_STATS_EVERY": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_STATS_EVERY", "0")
+    ),
+    "VLLM_NEURON_SPEC_STEP_TIMING": lambda: os.getenv(
+        "VLLM_NEURON_SPEC_STEP_TIMING", ""
     ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (

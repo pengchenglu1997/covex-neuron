@@ -97,6 +97,7 @@ from vllm_neuron.vllm.sample.rejection_sampler import RejectionSampler
 from vllm_neuron.vllm.spec_decode.dflash import DFlashProposer
 from vllm_neuron.vllm.spec_decode.dspark import DSparkProposer, spec_context_gate
 from vllm_neuron.vllm.spec_decode.eagle import EagleProposer
+from vllm_neuron.vllm.spec_decode import step_timing
 from vllm_neuron.vllm.spec_decode.step_stats import SpecStepStats
 from vllm_neuron.vllm.platform import SO_DISABLED_MESSAGE
 from vllm_neuron.utils.dcp_alignment import StepRow, dcp_prefill_cached_seq_len
@@ -1261,6 +1262,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     f"Unsupported speculative decoding method: {self.speculative_config.method}"
                 )
             self.rejection_sampler = RejectionSampler()
+
+        # Per-step time split, only when VLLM_NEURON_SPEC_STEP_TIMING names a file prefix.
+        step_timing.install(self)
 
         # InputBatch is initialized in initialize_kv_cache once KV cache groups are known
         self.input_batch = None

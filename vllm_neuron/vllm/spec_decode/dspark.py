@@ -19,6 +19,7 @@ import torch
 
 from vllm_neuron import envs
 from vllm_neuron.model.qwen3.dspark_model import dspark_ring_window
+from vllm_neuron.vllm.spec_decode import step_timing
 from vllm_neuron.vllm.spec_decode.dflash import (
     DFlashProposer,
     dflash_checkpoint_block_size,
@@ -171,7 +172,8 @@ class DSparkProposer(DFlashProposer):
             # Clear the previous owner's rows: a prefix-cache hit leaves the new
             # request's first positions unwritten.
             base = getattr(self.model, "_orig_mod", self.model)
-            base.model.free_slot(slot)
+            with step_timing.span("ring_clear"):
+                base.model.free_slot(slot)
             self._slot_of[req_id] = slot
         return slot
 
