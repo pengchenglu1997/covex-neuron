@@ -35,12 +35,16 @@ from .config import ErgoConfig
 # Routed experts run on two NKI kernels: the block-sparse prefill kernel
 # (kernels/moe_cte.py) for more than 128 tokens, and the busy-expert decode
 # kernel (kernels/moe_tkg.py) for up to 32 (33..256 with VLLM_NEURON_ERGO_MOE_ROWS_KERNEL=1:
-# kernels/moe_tkg_rows.py, each busy expert read once). Other sizes, and every size with
+# kernels/moe_tkg_rows.py, each busy expert read once; or VLLM_NEURON_ERGO_MOE_COMPACT=1: kernels/moe_compact.py +
+# kernels/moe_tkg_compact.py, each expert on its routed rows only). Other sizes, and every size with
 # VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy), use the
 # dense-masked torch path: every local expert on every token.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
 # Single-pass decode kernel for 33..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
 _ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
+# Row-compaction path for 33..256 rows (kernels/moe_compact.py + kernels/moe_tkg_compact.py): each local expert runs on
+# its own routed rows only. Off until a device run shows it faster; wins over the rows-kernel switch when both are on.
+_COMPACT = os.environ.get("VLLM_NEURON_ERGO_MOE_COMPACT", "0") == "1"
 _TKG_MAX_T = 32
 _ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
@@ -223,6 +227,45 @@ class ErgoMoE(nn.Module):
 
         return self._routed_busy_experts(x, comb, ergo_moe_tkg_rows_kernel)
 
+    def _routed_compacted(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """33..256 rows: every local expert runs on the rows routed to it, 32 rows per kernel item. fp32 ``[T, H]``.
+
+        ``comb [T, El]`` fixes which rows each expert gets (nonzero weight). The compaction kernel lists them per
+        expert in ascending row order; expert ``e``'s ``k``-th row sits in item ``e * L + k // 32``, slot ``k % 32``.
+        Items are listed busy first (an expert needs ``ceil(n_e / 32)`` of them), the kernel runs the first ``count``.
+        The epilogue then reads each (row, expert) result back by its rank and applies what ``_routed_busy_experts``
+        applies: the down scale, the expert RMSNorm, the routing weight, the sum over experts.
+        """
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .kernels.moe_compact import ROW_TILE, ergo_moe_compact_kernel, tile_count
+        from .kernels.moe_tkg_compact import ergo_moe_tkg_compact_kernel
+
+        T, El = comb.shape
+        L = tile_count(T)
+        NI = El * L
+        routed = comb != 0                                                 # [T, El]
+        n = routed.sum(0)                                                  # [El] rows per expert
+        rank = (torch.cumsum(routed.to(torch.int32), 0) - 1).clamp(min=0)  # [T, El] position in the expert's list
+        busy = (n.view(El, 1) > ROW_TILE * torch.arange(L, device=x.device).view(1, L)).reshape(NI)
+        item = torch.argsort((~busy).to(torch.int32) * NI + torch.arange(NI, dtype=torch.int32, device=x.device))
+        item = item.to(torch.int32)
+        idx, _ = wrap_nki(ergo_moe_compact_kernel)[2](comb=comb.contiguous())
+        out = wrap_nki(ergo_moe_tkg_compact_kernel)[2](
+            x=x, idx=idx.view(NI, ROW_TILE), item_expert=(item // L).view(1, NI, 1), item_id=item.view(1, NI, 1),
+            count=busy.sum().to(torch.int32).view(1, 1),
+            up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
+            dge="auto", nbuf=6,
+        )
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        y = out.sum(0).view(El, L * ROW_TILE, -1) * self.down_scale.unsqueeze(1)   # [El, L * 32, H]
+        flat = (torch.arange(El, device=x.device).view(1, El) * (L * ROW_TILE) + rank)      # [T, El] row of y
+        z = y.reshape(El * L * ROW_TILE, -1)[flat.reshape(-1)].view(T, El, -1)             # [T, El, H]
+        z = torch.where(routed.unsqueeze(-1), z, 0.0)       # unrouted pairs and items that did not run: unwritten
+        r = torch.rsqrt(z.square().mean(dim=-1) + self.eps)                                 # [T, El]
+        w = comb * r
+        return (z * w.unsqueeze(-1) * self.expert_norm.unsqueeze(0)).sum(1)
+
     def _routed_busy_experts(self, x: torch.Tensor, comb: torch.Tensor, kernel) -> torch.Tensor:
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
@@ -289,7 +332,9 @@ class ErgoMoE(nn.Module):
             comb = shard_select(comb, 1, self.tp_group)               # [T, El]
 
         T = x.shape[0]
-        if not _REFERENCE and _ROWS_KERNEL and _TKG_MAX_T < T <= _ROWS_MAX_T:
+        if not _REFERENCE and _COMPACT and _TKG_MAX_T < T <= _ROWS_MAX_T:
+            routed = self._routed_compacted(x, comb)
+        elif not _REFERENCE and _ROWS_KERNEL and _TKG_MAX_T < T <= _ROWS_MAX_T:
             routed = self._routed_tkg_rows(x, comb)
         elif not _REFERENCE and T >= _PREFILL_MIN_T:
             routed = self._routed_blocksparse(x, comb)

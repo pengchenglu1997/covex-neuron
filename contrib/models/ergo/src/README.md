@@ -15,6 +15,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `kernels/moe_cte.py` | NKI block-sparse prefill MoE (nkilib's blockwise kernel with two Ergo hooks: ungated ReLU², per-expert RMSNorm) |
 | `kernels/moe_tkg.py` | NKI decode MoE: one loop over the busy experts, FP8 weights read directly |
 | `kernels/moe_tkg_rows.py` | NKI decode MoE for 33..256 rows in one call: each busy expert's weights are read once, rows are tiled inside the kernel. Off by default (`VLLM_NEURON_ERGO_MOE_ROWS_KERNEL=1`); simulator and BIRSim tested, not run on a device: `test/unit/test_moe_tkg_rows_sim.py`, `test_moe_tkg_rows_birsim.py` |
+| `kernels/moe_compact.py`, `kernels/moe_tkg_compact.py` | Routed-row compaction for 33..256 decode rows: one GpSimd `nonzero_with_count` lists each local expert's routed rows (idea from the GLM-5.3 Trn2 MoE in aws-neuron/nki-library, Apache-2.0, credited in the file); the expert kernel then runs one item per (expert, 32 rows), gathering the rows with an indirect DMA. Off by default (`VLLM_NEURON_ERGO_MOE_COMPACT=1`); simulator and BIRSim tested, not run on a device: `test/unit/test_moe_compact_sim.py`, `test_moe_compact_birsim.py` |
 
 ## Feature status
 
@@ -54,7 +55,7 @@ dense loop:      4    4    4    4          ← what a dense MoE would stream fro
 - **Decode** (up to 32 tokens): `moe.py` sorts the busy experts first and passes their count; the kernel's single loop runs that
   many times and reads each expert's FP8 weights straight into the Tensor Engine. The two physical cores of a logical core split
   the expert's intermediate dimension.
-- **Decode, 33 to 256 tokens** (a speculative verify step with many requests): today 33..128 tokens use the torch path and 129..256 the prefill kernel. With `VLLM_NEURON_ERGO_MOE_ROWS_KERNEL=1` all of 33..256 go to `kernels/moe_tkg_rows.py`, which streams each busy expert's weights once for all 32-row tiles. The switch stays off until a device run shows it faster.
+- **Decode, 33 to 256 tokens** (a speculative verify step with many requests): today 33..128 tokens use the torch path and 129..256 the prefill kernel. With `VLLM_NEURON_ERGO_MOE_ROWS_KERNEL=1` all of 33..256 go to `kernels/moe_tkg_rows.py`, which streams each busy expert's weights once for all 32-row tiles. The switch stays off until a device run shows it faster. With `VLLM_NEURON_ERGO_MOE_COMPACT=1` (wins over the rows switch) the same 33..256 rows instead go through row compaction: each local expert runs only on the rows routed to it (about T/32 per expert for uniform routing), in 32-row items; an expert with more than 32 rows takes more items and its weights are read once per item.
 - **Prefill** (more than 128 tokens): tokens are grouped into blocks of 256 per expert, and only real blocks run.
 - Any other size, or `VLLM_NEURON_ERGO_MOE_REFERENCE=1`, uses the torch path in `moe.py` (every local expert on every token).
   Use it to check the kernels on a few prompts; it is too slow for serving.

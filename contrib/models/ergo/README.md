@@ -95,6 +95,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_ERGO_MOE_ROWS_KERNEL` | `0` | `1` runs the routed experts of a 33..256-row decode step in one NKI kernel call that reads each busy expert once (`src/kernels/moe_tkg_rows.py`); not yet run on a device |
+| `VLLM_NEURON_ERGO_MOE_COMPACT` | `0` | `1` runs the routed experts of a 33..256-row decode step on compacted rows: each local expert processes only the rows routed to it, 32 rows per kernel item (`src/kernels/moe_compact.py`, `src/kernels/moe_tkg_compact.py`); wins over `..._ROWS_KERNEL`; not yet run on a device |
 
 ### FP8 KV cache
 
