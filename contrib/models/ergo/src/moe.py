@@ -34,11 +34,15 @@ from .config import ErgoConfig
 
 # Routed experts run on two NKI kernels: the block-sparse prefill kernel
 # (kernels/moe_cte.py) for more than 128 tokens, and the busy-expert decode
-# kernel (kernels/moe_tkg.py) for up to 32. Other sizes, and every size with
+# kernel (kernels/moe_tkg.py) for up to 32 (33..256 with VLLM_NEURON_ERGO_MOE_ROWS_KERNEL=1:
+# kernels/moe_tkg_rows.py, each busy expert read once). Other sizes, and every size with
 # VLLM_NEURON_ERGO_MOE_REFERENCE=1 (to check the kernels' accuracy), use the
 # dense-masked torch path: every local expert on every token.
 _REFERENCE = os.environ.get("VLLM_NEURON_ERGO_MOE_REFERENCE", "0") == "1"
+# Single-pass decode kernel for 33..256 rows (kernels/moe_tkg_rows.py); off until a device run shows it faster.
+_ROWS_KERNEL = os.environ.get("VLLM_NEURON_ERGO_MOE_ROWS_KERNEL", "0") == "1"
 _TKG_MAX_T = 32
+_ROWS_MAX_T = 256
 _PREFILL_MIN_T = 129
 _PREFILL_BLOCK = 256
 from .mxfp4 import MAX_SHIFT, mxfp4_to_fp8_rows
@@ -209,15 +213,24 @@ class ErgoMoE(nn.Module):
 
     def _routed_tkg(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local experts at decode, skipping experts no token picked. fp32 ``[T, H]``."""
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
         from .kernels.moe_tkg import ergo_moe_tkg_ctl_kernel
+
+        return self._routed_busy_experts(x, comb, ergo_moe_tkg_ctl_kernel)
+
+    def _routed_tkg_rows(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
+        """33..256 rows in one kernel call: each busy expert's weights are read once. fp32 ``[T, H]``."""
+        from .kernels.moe_tkg_rows import ergo_moe_tkg_rows_kernel
+
+        return self._routed_busy_experts(x, comb, ergo_moe_tkg_rows_kernel)
+
+    def _routed_busy_experts(self, x: torch.Tensor, comb: torch.Tensor, kernel) -> torch.Tensor:
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         active = (comb != 0).any(dim=0)                                   # [El]
         El = active.shape[0]
         key = (~active).to(torch.int32) * El + torch.arange(El, dtype=torch.int32, device=x.device)
         ids = torch.argsort(key).to(torch.int32).view(1, El, 1)          # busy experts first
-        out = wrap_nki(ergo_moe_tkg_ctl_kernel)[2](
+        out = wrap_nki(kernel)[2](
             x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
             up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
             dge="auto", nbuf=6,
@@ -276,7 +289,9 @@ class ErgoMoE(nn.Module):
             comb = shard_select(comb, 1, self.tp_group)               # [T, El]
 
         T = x.shape[0]
-        if not _REFERENCE and T >= _PREFILL_MIN_T:
+        if not _REFERENCE and _ROWS_KERNEL and _TKG_MAX_T < T <= _ROWS_MAX_T:
+            routed = self._routed_tkg_rows(x, comb)
+        elif not _REFERENCE and T >= _PREFILL_MIN_T:
             routed = self._routed_blocksparse(x, comb)
         elif not _REFERENCE and T <= _TKG_MAX_T:
             routed = self._routed_tkg(x, comb)
