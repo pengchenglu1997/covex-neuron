@@ -131,7 +131,14 @@ and async correction. The drafter differs in three ways:
   non-persistent buffers of the drafter, so the worker subtracts them from the KV budget. `DSparkProposer` assigns one
   slot per running request, clears it for a new owner and frees it when the request finishes or is preempted; padding
   rows write to a scratch slot. Each step writes the accepted tokens' context K/V and then the block's own K/V, so rows
-  of rejected drafts are overwritten before anyone reads them.
+  of rejected drafts are overwritten before anyone reads them. The read of the ring is torch by default (it gathers each
+  request's ring, upcasts it to FP32 and builds `[B, kv heads, g, N, R]` scores). `VLLM_NEURON_DSPARK_RING_KERNEL=1` runs
+  an NKI kernel instead (`functional/attention/ring_attention.py`): per request, 512 ring positions at a time read in place
+  from the ring buffer by slot, an online FP32 softmax, probabilities rounded to BF16 for the `P V` matmul, and only the
+  tiles up to the request's last position (rows past it hold nothing a query can see). The additive mask (0 / -1e30, from
+  the ring positions) and the tile counts are built once per forward and shared by the five layers. When the ring length is
+  not a multiple of 512 the last tile is shifted back to end at the last ring row and its overlap with the tile before is
+  masked. One program per rank (grid 1).
 
 On vLLM 0.32 the V1 runner check lists "dspark speculative decoding" as unsupported (upstream runs DSpark only on the V2
 GPU runner). The Neuron policy sends DSpark to V1, which implements it, so `_apply_neuron_policy_patch` drops that one

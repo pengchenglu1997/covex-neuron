@@ -39,6 +39,14 @@ import torch.nn as nn
 from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_neuron.nn as neuron_nn
+from vllm_neuron import envs
+from vllm_neuron.functional.attention.ring_attention import (
+    build_ring_mask,
+    ring_attention_call,
+    ring_attention_n_tiles,
+    ring_attention_row_base,
+    ring_attention_supported,
+)
 from vllm_neuron.model.kv_cache import KVSpec
 from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.model.qwen3.config import DFlashConfig
@@ -52,6 +60,7 @@ from vllm_neuron.model.qwen3.dflash_model import (
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.parallel.neuron_parallel_state import try_get_rank_in_group_tensor
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +143,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
         self.register_buffer("ring_pos", None, persistent=False)
         self.register_buffer("_fused_kv_weight", None, persistent=False)
         self._ring_copy_failed = False
+        self._ring_kernel_refused = False
 
     @property
     def k_ring(self) -> list[torch.Tensor] | None:
@@ -232,12 +242,68 @@ class DSparkQwen3Model(DFlashQwen3Model):
 
     # -- block forward -----------------------------------------------------
 
-    def _ring_attention(self, i, attn, x, cos, sin, ring_slots, positions):
+    def _use_ring_kernel(self) -> bool:
+        """Whether the NKI ring attention kernel serves this model (``VLLM_NEURON_DSPARK_RING_KERNEL=1``).
+
+        Falls back to the torch path, once logged, where the kernel cannot run (no NKI, a CPU device without
+        the simulator, a ring under 512 rows, a head dim other than 128).
+        """
+        if not envs.VLLM_NEURON_DSPARK_RING_KERNEL:
+            return False
+        attn = self.layers[0].self_attn
+        rows = attn.num_attention_heads_per_rank // attn.num_key_value_heads_per_rank
+        # The kernel keeps the ring in BF16 (the checkpoint's dtype); another dtype reads through torch.
+        ok = self.config.torch_dtype == torch.bfloat16 and ring_attention_supported(
+            self.ring_len, rows * self.config.block_size, attn.head_dim
+        )
+        if ok and not can_run_kernel(self.ring_pos, is_lnc1_kernel=True):
+            ok = False
+        if not ok and not self._ring_kernel_refused:
+            logger.warning("DSpark: VLLM_NEURON_DSPARK_RING_KERNEL=1 but the kernel cannot serve this setup; torch path")
+            self._ring_kernel_refused = True
+        return ok
+
+    def _ring_attention_nki(self, i, attn, q, ring_slots, positions, state):
+        """Kernel form of the ring read: ``q`` is ``[B * N, nh, hd]`` (roped, normed), returns ``[B, N, nkv, g, hd]``.
+
+        The additive mask and the tile counts depend only on the ring positions, which every layer writes alike,
+        so the first layer builds them and the others reuse them (``state`` lives for one forward).
+        """
+        B = ring_slots.shape[0]
+        N = q.shape[0] // B
+        nkv, hd = attn.num_key_value_heads_per_rank, attn.head_dim
+        g = attn.num_attention_heads_per_rank // nkv
+        R = self.ring_len
+        if state.get("mask") is None:
+            slots = ring_slots.long()
+            rp = self.ring_pos.index_select(0, slots)  # [B, R]
+            qpos = positions.view(B, N, 1).to(torch.int32)
+            visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
+            state["mask"] = build_ring_mask(visible, R)
+            state["n_tiles"] = ring_attention_n_tiles(positions.view(B, N).max(dim=1).values, R)
+            state["row_base"] = ring_attention_row_base(ring_slots, R)
+        # rows of one kv head: (q head of its group, block row)
+        qk = q.view(B, N, nkv, g, hd).permute(0, 2, 3, 1, 4).reshape(B, nkv, g * N, hd).contiguous()
+        o = ring_attention_call(
+            qk,
+            self.k_ring[i],
+            self.v_ring[i],
+            state["mask"],
+            state["row_base"],
+            state["n_tiles"],
+            float(attn.scaling),
+        )
+        return o.view(B, nkv, g, N, hd).permute(0, 3, 1, 2, 4)
+
+    def _ring_attention(self, i, attn, x, cos, sin, ring_slots, positions, state=None):
         """Causal windowed attention of a query block over its request's ring.
 
         ``x`` is ``[B * N, H]`` (normed layer input), ``N`` queries per request.
         The block's own K/V are stored first, then every query reads the ring.
+        ``state`` is a dict shared by the layers of one forward (the kernel path keeps its mask in it).
         """
+        if state is None:
+            state = {}
         B = ring_slots.shape[0]
         T = x.shape[0]
         N = T // B
@@ -258,20 +324,23 @@ class DSparkQwen3Model(DFlashQwen3Model):
         row_slots = ring_slots.repeat_interleave(N)
         self._ring_write(i, row_slots, positions, k, v)
 
-        K = self.k_ring[i].index_select(0, ring_slots.long())  # [B, R, nkv, hd]
-        V = self.v_ring[i].index_select(0, ring_slots.long())
-        rp = self.ring_pos.index_select(0, ring_slots.long())  # [B, R]
-        qpos = positions.view(B, N, 1).to(torch.int32)
-        visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
-
         g = nh // nkv
-        qh = q.view(B, N, nkv, g, hd).float()
-        scores = torch.einsum("bnkgd,brkd->bkgnr", qh, K.float()) * attn.scaling
-        scores = scores.masked_fill(
-            ~visible[:, None, None], torch.finfo(scores.dtype).min
-        )
-        probs = torch.softmax(scores, dim=-1)
-        out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
+        if self._use_ring_kernel():
+            out = self._ring_attention_nki(i, attn, q, ring_slots, positions, state)
+        else:
+            K = self.k_ring[i].index_select(0, ring_slots.long())  # [B, R, nkv, hd]
+            V = self.v_ring[i].index_select(0, ring_slots.long())
+            rp = self.ring_pos.index_select(0, ring_slots.long())  # [B, R]
+            qpos = positions.view(B, N, 1).to(torch.int32)
+            visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
+
+            qh = q.view(B, N, nkv, g, hd).float()
+            scores = torch.einsum("bnkgd,brkd->bkgnr", qh, K.float()) * attn.scaling
+            scores = scores.masked_fill(
+                ~visible[:, None, None], torch.finfo(scores.dtype).min
+            )
+            probs = torch.softmax(scores, dim=-1)
+            out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
         out = out.reshape(T, nh * hd).to(attn.dtype) @ attn.o_proj_weight
         if attn.world_size > 1:
             # Use the result: GroupCoordinator.all_reduce may be out of place.
@@ -295,11 +364,12 @@ class DSparkQwen3Model(DFlashQwen3Model):
             input_ids, scatter_tokens=False, rank=rank
         ).to(dtype)
         cos, sin = self.rotary_emb(positions, device=hidden_states.device, dtype=dtype)
+        state: dict = {}
         for i, layer in enumerate(self.layers):
             residual = hidden_states
             h = layer.input_layernorm(hidden_states)
             h = self._ring_attention(
-                i, layer.self_attn, h, cos, sin, ring_slots, positions
+                i, layer.self_attn, h, cos, sin, ring_slots, positions, state
             )
             hidden_states = residual + h
             residual = hidden_states

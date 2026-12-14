@@ -131,12 +131,20 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   a chunk to 2,042, and with DCP every chunk after the first must start on a multiple of 256 (DCP size x KV block size): the
   runner raised `DCP prefill requires cached_seq_len to be divisible by ... (8 * 32 = 256); got 2042` at the second chunk of
   a prompt over 2,042 tokens. A step that holds prompt chunks only keeps no slots free; decode steps still do.
-- **Drafter attention window:** `VLLM_NEURON_DSPARK_WINDOW` tokens (default 4096; the checkpoint was trained with 32768).
+- **Drafter attention window:** `VLLM_NEURON_DSPARK_WINDOW` tokens (default 4096; the checkpoint's config ships
+  `sliding_window` 32768 on all five draft layers, so 4096 is a reduction of the shipped drafter, not the shipped setting).
   The drafter keeps its own KV in device memory (the ring), `window + 8` positions for each of `max-num-seqs + 1` slots,
   outside vLLM's KV cache. Per core at TP 64 (one KV head of 128 per rank, 5 layers, BF16) it is
   `2 x 5 x (max-num-seqs + 1) x (window + 8) x 128 x 2` bytes plus 4 bytes per position: about 347 MB at window 4096 with
   `--max-num-seqs 32`, about 2.77 GB at 32768. The ring and the drafter's fused context K/V weight (about 21 MB per core)
   are counted as drafter buffers, so vLLM sizes its KV cache without them; the server logs the ring's bytes per core.
+- **Ring attention kernel:** `VLLM_NEURON_DSPARK_RING_KERNEL=1` replaces the drafter's torch read of the ring (it gathers
+  each request's whole ring, upcasts it to FP32 and builds the full score matrix) with an NKI kernel
+  (`vllm_neuron/functional/attention/ring_attention.py`) that reads the ring in place, 512 positions at a time, with an
+  online FP32 softmax, and visits only the ring rows a request has filled. Same math on the same BF16 ring (the
+  probabilities are rounded to BF16 for the `P V` matmul; scores, softmax statistics and the accumulator are FP32). It runs
+  on one physical core per rank (grid 1). Off by default; CPU tests (NKI simulator, and compile plus BIRSim on CPU)
+  cover it, it has not run on Trainium. It needs a ring of at least 512 rows, else the torch path runs.
 - **Window 32768 at low concurrency:** the ring grows with `--max-num-seqs`, not with the requests in flight. A server for
   c1 / c4 runs can use the trained window with a small `--max-num-seqs` (4 slots + 1 at 32768: about 420 MB per core).
 - **Device memory:** on vLLM 0.32, Ergo without DSpark ran out of device memory at `--gpu-memory-utilization 0.86` during an
@@ -159,6 +167,7 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_DSPARK_WINDOW` | `4096` | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive; only with `--speculative-config` method `dspark` |
+| `VLLM_NEURON_DSPARK_RING_KERNEL` | `0` | `1` reads the drafter's KV ring with the NKI ring attention kernel instead of torch (same math; falls back to torch where the kernel cannot run); only with method `dspark` |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 | `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |
 
