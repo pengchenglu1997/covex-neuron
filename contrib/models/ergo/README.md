@@ -187,3 +187,40 @@ pip install -e contrib/models/ergo
 ERGO_MODEL_PATH=/path/to/Ergo ERGO_TOKENIZER_PATH=/path/to/ergo-tok NEURON_SKIP_EFA_AFFINITY=1 \
     pytest contrib/models/ergo/test/integration/test_model.py -v -s --timeout=10800
 ```
+
+### Golden records and the accuracy gate
+
+[`tools/golden_record.py`](tools/golden_record.py) and [`tools/golden_gate.py`](tools/golden_gate.py) compare a candidate
+server (FP8 KV, speculative decoding, a scheduler change) with the reference configuration (BF16 KV, official stack)
+through the served OpenAI API only. They need no model code and no extra packages. Their stub-server tests are in
+`test/unit/test_golden_gate.py` and run with the CPU tests above.
+
+1. On the reference server, record a fixed prompt set (short, mid and long needle prompts up to the served maximum, a
+   multi-turn conversation, three questions after one shared prefix). Each record holds the greedy continuation, the top-k
+   logprobs and the margin (top-1 minus top-2 logprob) at every position, plus model, server settings, commit and date:
+
+   ```bash
+   python contrib/models/ergo/tools/golden_record.py --url http://localhost:8000 --model ergo \
+       --out golden_bf16.jsonl --commit "$(git rev-parse HEAD)" --meta kv=bf16 --meta spec=off
+   ```
+
+2. On the candidate server, replay it:
+
+   ```bash
+   python contrib/models/ergo/tools/golden_gate.py --golden golden_bf16.jsonl --url http://localhost:8000 \
+       --label fp8kv --out gate_fp8kv.json
+   ```
+
+   Teacher-forced: the candidate is sent prompt + golden continuation with `prompt_logprobs`, so its top-1 at every golden
+   position is read with the golden prefix as context. A position is a flip when the candidate's top-1 differs from the
+   golden token. Flips are counted by the golden margin: tier A (`--tier-a-margin`, default 1.5) must have none, tier B
+   (`--tier-b-margin`, default 0.5) stays within `--tier-b-max-rate` / `--tier-b-max-flips`, tier C is reported only.
+   Prompts above `--stepwise-above` tokens are checked at a few positions with `max_tokens=1` requests instead, because
+   `prompt_logprobs` computes a vocabulary-wide row for every prompt token. A free-running greedy comparison reports the
+   first divergence per prompt; one in tier A fails. Exit code 0 pass, 1 flips over budget, 2 error (unreachable server,
+   malformed or short response, no tier-A position checked).
+
+3. Calibrate the thresholds before trusting them. Whatever a correct BF16 engine flips is the noise floor. Gate a second
+   BF16 run, and a BF16 run at another batch size (`--concurrency 4`), against the same golden file with `--report-only`,
+   then `golden_gate.py --suggest-from run2.json run3.json` prints a tier-A margin 25 % above the largest flipped margin.
+   Use that as `--tier-a-margin`, and set the tier-B budget from the highest tier-B flip rate seen there.
