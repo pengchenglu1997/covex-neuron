@@ -152,6 +152,42 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   speculation off for a batch once its longest sequence reaches that length (it then decodes one token per step, as near
   `--max-model-len`), to compare both on the same server.
 
+### Synthetic acceptance length (throughput runs only)
+
+vLLM's `--speculative-config` options `rejection_sample_method` `"synthetic"` plus exactly one of
+`synthetic_acceptance_length` (a float in `[1, K + 1]`) or `synthetic_acceptance_rates` (`K` unconditional rates, each in
+`[0, 1]`, non-increasing) pin how many draft tokens each verify step accepts. They are off by default (`"standard"`, real
+acceptance) and Ergo applies them in its verify graph. Use them to measure speed at an agreed acceptance length, never to
+check output: accepted drafts need not match the target, so the generated text is not valid.
+
+```bash
+    --speculative-config '{"method": "dspark", "model": "/path/to/Ergo-dspark", "num_speculative_tokens": 7,
+        "rejection_sample_method": "synthetic", "synthetic_acceptance_length": 4.07}'
+```
+
+- **Meaning of the length:** `AL = 1 + accepted drafts per verify step`; the 1 is the target's own token. It is vLLM's
+  definition, used unchanged. With `synthetic_acceptance_length` each step accepts `floor(AL - 1)` or `floor(AL - 1) + 1`
+  drafts (AL 4.07, K 7: 3 drafts 93% of steps, 4 drafts 7%), so the mean is the length and no step is further off.
+  Positions beyond that are drafted and verified for nothing. With `synthetic_acceptance_rates` position `i` is accepted
+  with probability `rates[i]` (all of the first `i + 1` drafts), so a step's accepted count can vary widely.
+- **What counts as accepted:** one coin per request and step decides the accepted count; accepted positions emit the drafts,
+  the first rejected position emits the target's token, and a step that accepts all `K` drafts adds the bonus token. Same
+  distribution as vLLM's per-position draws, for any rates. Rows that are plain decode steps (no drafts) are unaffected.
+- **Choosing the length:** for a benchmark that compares with a published acceptance-length table, take its value for the
+  same `K` and thinking mode. The InferenceX Ergo table (temperature 1.0, SPEED-Bench coding), `K = 1..8`:
+  thinking on `1.85 2.52 3.06 3.44 3.73 3.96 4.07 4.28`, thinking off `1.85 2.54 3.13 3.49 3.76 4.10 4.20 4.28`.
+  The agentic throughput leg uses thinking on unless its harness says otherwise.
+- **`num_speculative_tokens`:** the length must be at most `K + 1`. If `--max-num-seqs` forces a smaller `K` (the platform
+  lowers it so that `max-num-seqs x (K + 1) <= 256`), the rates are cut to the new `K`; the server refuses to start when
+  that would drop an accepted position (for example AL 8.5 on a server limited to `K = 7`).
+- **Refused combinations:** `enable_adaptive_verification` (its verify budget follows real acceptance), and a target that does
+  not apply the option (the server would run real acceptance and look like a synthetic run).
+- **Compile:** the rates are constants of the verify graph, so a synthetic server compiles its own verify graphs for each
+  `K` and length, and does not reuse a real-acceptance server's. Start each one with its own compile cache and warm-up.
+- **Check a run:** with `VLLM_NEURON_SPEC_STATS_EVERY` the step log shows the histogram of accepted drafts per row; at one
+  request its mean over 200 or more steps should be `AL - 1` within 2%. A histogram that shows one count only means the
+  per-step coin is not changing on the device (not checked on a device yet: CPU tests only).
+
 ### Settings
 
 | Environment variable | Default | Meaning |

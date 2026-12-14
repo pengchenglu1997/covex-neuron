@@ -2703,6 +2703,51 @@ class NeuronPlatform(Platform):
                 max_num_seqs,
             )
             spec.num_speculative_tokens = k
+        cls._fit_dspark_synthetic_acceptance(vllm_config)
+
+    @classmethod
+    def _fit_dspark_synthetic_acceptance(cls, vllm_config) -> None:
+        """Check ``rejection_sample_method="synthetic"`` for DSpark and fit it to K.
+
+        vLLM resolves ``synthetic_acceptance_length`` into one rate per drafted
+        position before the platform lowers ``num_speculative_tokens``, so the
+        rates are cut to the final K (positions dropped must have rate 0). The
+        target must pass the rates into its traced rejection sampler
+        (``supports_synthetic_acceptance``); otherwise the server would run with
+        real acceptance and look like a synthetic run. Adaptive verification
+        sizes the verify budget from real acceptance and is refused with it.
+
+        Raises:
+            ValueError: the target ignores synthetic acceptance, adaptive
+                verification is on, or the rates cannot be cut to K.
+        """
+        spec = vllm_config.speculative_config
+        if getattr(spec, "rejection_sample_method", "standard") != "synthetic":
+            return
+        from vllm_neuron.model.registry import get_models
+        from vllm_neuron.nn.rejection_sampler import fit_synthetic_rates
+
+        models = dict(get_models())
+        archs = getattr(vllm_config.model_config, "architectures", None) or []
+        if not any(
+            getattr(models.get(arch), "supports_synthetic_acceptance", False)
+            for arch in archs
+        ):
+            raise ValueError(
+                "rejection_sample_method='synthetic' with DSpark needs a target "
+                "that applies it inside its traced graph; "
+                f"{archs or 'this model'} does not, so the server would run "
+                "real acceptance. Remove rejection_sample_method."
+            )
+        if getattr(spec, "enable_adaptive_verification", False):
+            raise ValueError(
+                "enable_adaptive_verification is not compatible with "
+                "rejection_sample_method='synthetic': the synthetic acceptance "
+                "length is defined for a fixed number of drafts per step."
+            )
+        spec.synthetic_acceptance_rates = fit_synthetic_rates(
+            list(spec.synthetic_acceptance_rates), spec.num_speculative_tokens
+        )
 
     @classmethod
     def _dcp_spec_allowed(cls, vllm_config) -> bool:

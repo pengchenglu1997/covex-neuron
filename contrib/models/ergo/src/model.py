@@ -815,6 +815,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             self.sampler = Sampler(
                 self.on_device_sampling_config, process_group=self.tp_group.device_group
             )
+        # speculative_config rejection_sample_method="synthetic": per-position
+        # conditional rates for the traced rejection sampler (None => real
+        # acceptance). Read at construction, where the worker sets the vLLM config.
+        from vllm_neuron.nn.rejection_sampler import resolve_synthetic_conditional_rates
+
+        self._synthetic_conditional_rates = resolve_synthetic_conditional_rates()
 
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
@@ -861,7 +867,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
-            accepted = rejection_sampler(spec_decode_metadata, sampled)
+            accepted = rejection_sampler(
+                spec_decode_metadata,
+                sampled,
+                synthetic_conditional_rates=self._synthetic_conditional_rates,
+            )
             return (accepted, aux, gathered) if aux is not None else accepted
         if aux is not None:
             return sampled, aux, gathered

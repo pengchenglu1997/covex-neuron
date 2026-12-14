@@ -21,6 +21,38 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
     return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, prev)]
 
 
+def fit_synthetic_rates(rates: list[float], spec_len: int) -> list[float]:
+    """Cut a per-position rate list to ``spec_len`` positions.
+
+    vLLM resolves ``synthetic_acceptance_length`` into one rate per
+    ``num_speculative_tokens`` at config time. The Neuron platform can lower that
+    number afterwards (DSpark fits it to the verify-row limit), so the list can be
+    longer than the step. Dropped positions must have rate 0: dropping a nonzero
+    rate would change the acceptance length the user asked for.
+
+    Raises:
+        ValueError: the list is shorter than ``spec_len``, or a dropped rate is
+            above 0.
+
+    Example:
+        >>> fit_synthetic_rates([1.0, 1.0, 1.0, 0.07, 0.0, 0.0, 0.0, 0.0], 7)
+        [1.0, 1.0, 1.0, 0.07, 0.0, 0.0, 0.0]
+    """
+    if len(rates) < spec_len:
+        raise ValueError(
+            f"synthetic acceptance has {len(rates)} per-position rates but the "
+            f"step drafts {spec_len} tokens"
+        )
+    if any(r > 0.0 for r in rates[spec_len:]):
+        raise ValueError(
+            f"synthetic acceptance rates {list(rates)} accept positions beyond "
+            f"the {spec_len} drafts this server verifies per step, so the "
+            "requested acceptance length cannot be reached; lower "
+            "synthetic_acceptance_length or max-num-seqs"
+        )
+    return list(rates[:spec_len])
+
+
 def resolve_synthetic_conditional_rates() -> list[float] | None:
     """Per-position conditional acceptance rates for the current vLLM config.
 
@@ -72,9 +104,10 @@ def rejection_sampler(
     This function only handles the rejection logic.
 
     When ``synthetic_conditional_rates`` is provided, accept/reject is drawn
-    synthetically (``u < rate[pos]``) instead of by draft/target agreement,
-    pinning acceptance length to a calibrated target for throughput benchmarking.
-    Mirrors upstream vLLM's ``rejection_sample_method="synthetic"``.
+    synthetically instead of by draft/target agreement, pinning the acceptance
+    length to a calibrated target for throughput benchmarking. The accepted-draft
+    count has the distribution of upstream vLLM's
+    ``rejection_sample_method="synthetic"``. Output text is then not valid.
 
     Args:
         spec_decode_metadata: Object containing:
@@ -85,9 +118,10 @@ def rejection_sampler(
         target_token_ids: Sampled token IDs from all positions [num_target_tokens]
             where num_target_tokens = sum(num_draft_tokens) + batch_size
             Positions are interleaved: [drafts_0, bonus_0, drafts_1, bonus_1, ...]
-        synthetic_conditional_rates: Optional ``max_spec_len`` per-position
-            *conditional* rates ``c_i = P(accept i | accept i-1)``; enables
-            synthetic mode. ``None`` (default) => standard greedy.
+        synthetic_conditional_rates: Optional per-position *conditional* rates
+            ``c_i = P(accept i | accept i-1)``, at least ``max_spec_len`` of them
+            (extra ones must be 0); enables synthetic mode. ``None`` (default)
+            => standard greedy.
 
     Returns:
         ``[batch_size, max_spec_len+1]`` int32 with ``-1`` for rejected
@@ -139,17 +173,25 @@ def rejection_sampler(
     # Per-position acceptance mask. Both modes mask invalid positions to False so
     # the sequential early-termination below treats padding as a rejection.
     if synthetic_conditional_rates is not None:
-        # Synthetic: accept iff u < rate[pos]. One coin/request broadcast across
-        # positions (the step-function schedule needs only one); a [batch,
-        # spec_len] draw degenerates in the full graph. Rates via per-scalar
-        # torch.full + cat, not torch.tensor(list): the full-graph tracer rejects
-        # a lifted list constant but traces scalar-fill factory ops cleanly.
+        # Synthetic, as vLLM's rejection_sample_method="synthetic": position i is
+        # accepted with unconditional probability p_i = c_0 * ... * c_i, the first
+        # reject ends the row, all accepted adds the bonus token. vLLM draws one
+        # coin per draft position and accepts iff coin < c_i, which gives
+        # P(n >= i + 1) = p_i for the accepted-draft count n. Here one coin per
+        # request decides the same: n >= i + 1 iff u < p_i (p is non-increasing,
+        # so the accepted positions are a prefix). Same distribution of n for any
+        # rates; a [batch, spec_len] draw degenerates in the full graph. Rates via
+        # per-scalar torch.full + cat, not torch.tensor(list): the full-graph
+        # tracer rejects a lifted list constant but traces scalar-fill factory
+        # ops cleanly.
+        uncond, running = [], 1.0
+        for r in synthetic_conditional_rates:
+            running *= r
+            uncond.append(running)
+        uncond = fit_synthetic_rates(uncond, max_spec_len)
         uniform_probs = torch.rand((batch_size, 1), dtype=torch.float32, device=device)
         rates_row = torch.cat(
-            [
-                torch.full((1,), r, dtype=torch.float32, device=device)
-                for r in synthetic_conditional_rates
-            ]
+            [torch.full((1,), r, dtype=torch.float32, device=device) for r in uncond]
         ).unsqueeze(0)  # [1, max_spec_len]
         matches = (uniform_probs < rates_row) & valid
     else:

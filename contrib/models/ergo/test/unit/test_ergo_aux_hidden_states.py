@@ -147,6 +147,7 @@ def _lm(T, aux_layers, ods):
     lm.lm_head = nn.Linear(H, V, bias=False)
     lm.on_device_sampling_config = object() if ods else None
     lm._gather_logits = False
+    lm._synthetic_conditional_rates = None
     lm.sampler = lambda logits, params, logit_mask=None, tp_rank=None: logits.argmax(
         -1
     ).to(torch.int32)
@@ -188,7 +189,7 @@ def test_return_shapes_match_the_runner(monkeypatch, aux_layers):
     accepted = torch.tensor([[5, 6, -1], [7, 8, 9]], dtype=torch.int32)
     import vllm_neuron.nn.rejection_sampler as rs
 
-    monkeypatch.setattr(rs, "rejection_sampler", lambda md, sampled: accepted)
+    monkeypatch.setattr(rs, "rejection_sampler", lambda md, sampled, **kw: accepted)
     out = _run(_lm(6, aux_layers, ods=True), 6, spec=object(), mql=3)
     assert isinstance(out, tuple) and len(out) == (4 if has_aux else 2)
     assert out[0] is accepted
