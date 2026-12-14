@@ -1023,3 +1023,109 @@ def test_refresh_skips_requests_that_do_not_read_the_prefix_cache(model_dir):
     s._refresh_waiting_prefixes()
     assert free_ids(s) == before
     assert s.prefix_refresh_blocks_moved == 0
+
+
+# ------------------------------------------- waiting_order with a host tier
+
+
+class HostTier:
+    """Stands in for the offloading connector: ``peek_host_hit`` reports a host hit
+    per request id, and records each call."""
+
+    def __init__(self, hits):
+        self.hits = hits
+        self.calls = []
+
+    def peek_host_hit(self, request, num_computed_tokens):
+        self.calls.append((request.request_id, num_computed_tokens))
+        return self.hits.get(request.request_id, 0)
+
+
+def host_queue(s):
+    """A is cached in HBM. Waiting, in arrival order: X (600 new tokens), A2 (A + 32
+    tokens), Y (600 new tokens whose host tier holds 560)."""
+    a_tokens = tokens(1, 320)
+    finish(s, make_request("A", a_tokens, 1))
+    s.add_request(make_request("X", tokens(3, 600), 1))
+    s.add_request(make_request("Y", tokens(4, 600), 1))
+    s.add_request(make_request("A2", a_tokens + [5] * 32, 1))
+
+
+@pytest.mark.parametrize("name", ["uncached_first", "aged_cost"])
+def test_host_hit_counts_as_cached_in_the_order(model_dir, name):
+    s = make_scheduler(model_dir, waiting_order=name)
+    host_queue(s)
+    s.connector = HostTier({"Y": 560})
+    s._order_waiting()
+    # A2: 32 uncached, Y: 600 - 560 = 40, X: 600.
+    assert [r.request_id for r in s.waiting] == ["A2", "Y", "X"]
+    # Y was asked past its HBM hit (none); A2 past A's 320 tokens.
+    assert ("Y", 0) in s.connector.calls and ("A2", 320) in s.connector.calls
+    assert s._uncached_tokens["Y"][0] == 40
+
+
+def test_without_the_host_hit_the_order_is_by_hbm_hit_only(model_dir):
+    s = make_scheduler(model_dir, waiting_order="uncached_first")
+    host_queue(s)
+    s._order_waiting()
+    assert [r.request_id for r in s.waiting] == ["A2", "X", "Y"]
+    s2 = make_scheduler(model_dir, waiting_order="uncached_first")
+    host_queue(s2)
+    s2.connector = HostTier({})
+    s2._order_waiting()
+    assert [r.request_id for r in s2.waiting] == ["A2", "X", "Y"]
+
+
+def test_host_hit_is_capped_at_the_prompt_and_summed_over_children(model_dir):
+    s = make_scheduler(model_dir, waiting_order="uncached_first")
+    host_queue(s)
+
+    class Multi:
+        _connectors = [HostTier({"X": 400}), object(), HostTier({"X": 10_000})]
+
+    s.connector = Multi()
+    s._order_waiting()
+    assert s._uncached_tokens["X"][0] == 0
+    assert s._host_hit_tokens(next(r for r in s.waiting if r.request_id == "X"), 100) == 500
+
+
+def test_no_host_lookup_when_the_prefix_cache_is_off(model_dir):
+    s = make_scheduler(model_dir, waiting_order="uncached_first", caching=False)
+    s.add_request(make_request("X", tokens(3, 600), 1))
+    s.add_request(make_request("Y", tokens(4, 300), 1))
+    s.connector = HostTier({"X": 560})
+    s._order_waiting()
+    assert s.connector.calls == []
+    assert [r.request_id for r in s.waiting] == ["Y", "X"]
+
+
+def test_host_lookup_runs_at_most_every_five_seconds(model_dir):
+    s = make_scheduler(model_dir, waiting_order="uncached_first")
+    host_queue(s)
+    s.connector = HostTier({"Y": 560})
+    s._order_waiting()
+    first = len(s.connector.calls)
+    s.test_clock[0] += 4.0
+    s._order_waiting()
+    assert len(s.connector.calls) == first
+    s.test_clock[0] += 2.0
+    s._order_waiting()
+    assert len(s.connector.calls) == 2 * first
+
+
+def test_failing_host_lookup_turns_the_order_off_not_the_engine(model_dir, caplog):
+    s = make_scheduler(model_dir, waiting_order="uncached_first")
+    host_queue(s)
+
+    class Broken:
+        def peek_host_hit(self, request, num_computed_tokens):
+            raise RuntimeError("index busy")
+
+    s.connector = Broken()
+    s._run_optional("waiting_order", s._order_waiting)
+    assert "waiting_order" in s._optional_failed
+    assert [r.request_id for r in s.waiting] == ["X", "Y", "A2"]
+    # Later passes skip the order and the queue drains.
+    s.connector = None
+    run_until_idle(s)
+    assert not s.waiting and not s.running

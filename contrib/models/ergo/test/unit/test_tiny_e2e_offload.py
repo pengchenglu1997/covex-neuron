@@ -15,10 +15,11 @@ the cold prefill chunks the prompt differently. A control arm (no connector, sam
 step 4: that shows the eviction really happened, so a non-zero cached length at step 4 can only come from the
 host tier. ``"verify": true`` makes the connector read every copied block back and compare it byte for byte.
 
-It needs ``ergo_tiny_ckpt.py`` and ``test_tiny_e2e_fp8.py`` (the end-to-end helper) next to it and is skipped
-without them. Two engine starts, minutes on CPU: opt in with ERGO_E2E_OFFLOAD=1.
+It uses ``ergo_tiny_ckpt.py`` and ``test_tiny_e2e_fp8.py`` (the end-to-end helper) next to it. The MoE layers run
+the NKI decode kernel in the simulator (tiny model: hidden 2048, MoE intermediate 1024; set ERGO_E2E_MOE_REFERENCE=1
+for the torch reference). Two engine starts, minutes on CPU: marked ``slow``, and opt in with ERGO_E2E_OFFLOAD=1.
 
-    ERGO_E2E_OFFLOAD=1 VLLM_NEURON_CPU_MODE=1 ERGO_E2E_OUT=/some/dir pytest \
+    ERGO_E2E_OFFLOAD=1 VLLM_NEURON_CPU_MODE=1 ERGO_E2E_OUT=/some/dir pytest -m slow \
         contrib/models/ergo/test/unit/test_tiny_e2e_offload.py -s
 """
 
@@ -30,9 +31,12 @@ import torch
 
 e2e = pytest.importorskip("test_tiny_e2e_fp8", reason="needs the tiny end-to-end helper")
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("ERGO_E2E_OFFLOAD") != "1", reason="Set ERGO_E2E_OFFLOAD=1 to run the two-engine comparison."
-)
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(
+        os.environ.get("ERGO_E2E_OFFLOAD") != "1", reason="Set ERGO_E2E_OFFLOAD=1 to run the two-engine comparison."
+    ),
+]
 
 CHUNK = 128
 SEG = 512

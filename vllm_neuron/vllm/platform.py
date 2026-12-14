@@ -2701,6 +2701,25 @@ class NeuronPlatform(Platform):
                 "CPU KV offloading with DCP does not support canonical_layout; remove "
                 "it from kv_connector_extra_config"
             )
+        # Speculative decoding. The connector copies only the paged KV of the target's
+        # groups. DSpark keeps its draft KV in a per-slot ring outside the paged cache,
+        # its verify rows write above the confirmed length and the scheduler rolls the
+        # rejected ones back before any store covers them, so it needs nothing from the
+        # connector (design doc, "Offloading with speculative decoding"). Other
+        # methods (EAGLE3, DFlash, MTP) keep their draft layers in the paged cache or
+        # verify with a different row layout, and none was checked with the host tier.
+        # Whether DCP itself allows DSpark on this target is the check further down in
+        # _validate_dcp_config; this one only keeps the other methods out of the
+        # offloading configuration.
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        method = getattr(speculative_config, "method", None)
+        if speculative_config is not None and method != "dspark":
+            raise ValueError(
+                "CPU KV offloading with DCP supports speculative decoding only with "
+                f"the DSpark method (speculative method {method!r}). Use DSpark, "
+                "remove the CPU offloading connector (kv_transfer_config or "
+                "--kv-offloading-size), or disable speculative decoding."
+            )
         parallel_config = vllm_config.parallel_config
         for name, label in (
             ("pipeline_parallel_size", "pipeline parallelism"),

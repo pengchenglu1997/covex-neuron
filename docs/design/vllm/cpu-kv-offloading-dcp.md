@@ -10,7 +10,8 @@ myst:
 # CPU KV offloading with DCP: design
 
 Status: implemented on branch `feat/host-kv-offload-dcp` (changes C1 to C7 and the
-CPU tests T1 to T4 below). It has not run on a device: the on-device checks of
+CPU tests T1 to T4 below), with the O1 preparation of branch `offload-o1-prep` on
+top (changes C8 to C11, below). It has not run on a device: the on-device checks of
 "Implementation order" step 8 are still open. It extends
 [CPU KV offloading design](cpu-kv-offloading.md), which describes the connector
 as it runs today without DCP. Read that document first.
@@ -48,7 +49,8 @@ The smallest version that can show a gain:
 | KV dtype | Any: the copy moves bytes. BF16 is the first device target |
 | FP8 global plus BF16 sliding (carrier layout) | Designed here, covered by CPU tests, device run after the FP8 branch lands |
 | Runner | Model Runner V1 (DCP already forces V1, `model_runner_v2_policy.py`) |
-| Speculative decoding, PP > 1, PCP, vLLM data parallelism, `canonical_layout`, `MultiConnector` | Refused with DCP |
+| Speculative decoding | DSpark only, where DCP itself allows DSpark ("Offloading with speculative decoding"). Every other method is refused |
+| PP > 1, PCP, vLLM data parallelism, `canonical_layout`, `MultiConnector` | Refused with DCP |
 | Sliding groups that are DCP-sharded | Refused (vLLM 0.32 refuses them too) |
 
 Correctness comes before speed: a spill followed by a fill must give
@@ -372,9 +374,19 @@ Covered conditions of C1 (all checked at config time, with one message each):
   `MultiConnector` with an offloading child is refused.
 - `xfer_mode` is `sync` or `auto` (C2).
 - `blocks_per_chunk` is 1 (no `block_size` key either), no `canonical_layout`.
-- No speculative decoding (DCP refuses it already), `pipeline_parallel_size`
-  and `prefill_context_parallel_size` are 1, `data_parallel_size` is 1.
+- No speculative decoding, or DSpark (C9); the other methods are refused.
+  `pipeline_parallel_size` and `prefill_context_parallel_size` are 1,
+  `data_parallel_size` is 1.
 - Hybrid KV cache on. A single-group model is allowed.
+
+O1 preparation changes (branch `offload-o1-prep`):
+
+| # | File | Function or place | Change |
+| --- | --- | --- | --- |
+| C8 | `scheduler.py`, `neuron_offloading_connector.py` | `_order_waiting`, `_host_hit_tokens`; `NeuronOffloadingConnector.peek_host_hit` | The waiting order counts the host-tier hit as cached ("Waiting order with a host tier") |
+| C9 | `platform.py` | `_validate_dcp_offloading_config` | Speculative decoding with the offloading connector under DCP: DSpark only; the message names the method ("Offloading with speculative decoding") |
+| C10 | `test_tiny_e2e_offload.py`, `ergo_tiny_ckpt.py`, `test_tiny_e2e_fp8.py` | tiny model | Hidden size 2048 and MoE intermediate size 1024, MoE kernel path by default, so the end-to-end test runs in this tree |
+| C11 | `neuron_offloading_connector.py` | `NeuronOffloadingConnectorWorker._log_step_copies`, `_XferStats`, `_StepTotals` | One info line per step with copies: calls, bytes, ms, stall ("Copy log") |
 
 Everything else of the connector stays: the worker, the host memory checks, the
 failure handling and the drain. The changes touch the scheduler-side decisions
@@ -386,6 +398,148 @@ upstream block is copied. A test harness may adapt
 (Apache-2.0); the file that does names the path in a comment. vllm-ascend's
 `swap_blocks_batch` path is the template for a later batched copy op and is not
 used in the first version.
+
+## Waiting order with a host tier
+
+`waiting_order` `uncached_first` and `aged_cost` put the waiting requests that have
+not started in order by their uncached prompt tokens. The count used to be the
+prompt minus the HBM prefix hit (`find_longest_cache_hit`). With a host tier a
+request whose prefix is only on the host looked as expensive as a cold one, so a
+request that a load would serve in a few copy calls waited behind cold prompts of
+the same size. `scheduler.py` now takes the host hit past the HBM hit from the
+connector (`peek_host_hit`, C8): the uncached count is the prompt minus the HBM hit
+minus the host hit. The order, not the admission, changes: the base scheduler still
+asks the connector for the real hit when it admits a request, so the tokens a
+request loads or computes, and the output, do not change. The admission limits of
+`can_schedule` do not use hit counts and need no change. `prefix_refresh_s` keeps
+HBM blocks only on purpose: a host hit is loaded into new blocks, so no free block
+of the HBM cache protects it.
+
+`peek_host_hit(request, num_computed_tokens)` runs the same aligned lookup as
+`get_num_new_matched_tokens` (the loop moved into `_aligned_lookup`, which both
+use) but calls upstream's `_lookup_complete_chunks`, which reads the host index
+only. It does not clear the request's block ids, count a lookup event or a latency
+sample, take the failed-load flag, or note a deferred lookup, and it restores
+`num_locally_computed_tokens`. A pending lookup, a request with transfers of its
+own, a request that skips the prefix cache and an unknown request give 0, so the
+order falls back to the HBM-only count. The scheduler caches the count for 5 s per
+request, as before, and a failing peek switches `waiting_order` off for the run
+like any other optional feature (`_run_optional`). The partial-tail hit is not
+counted (a lower bound; the feature is off under DCP).
+
+Not done: the ordering does not weigh the copy cost of a host hit against computing
+the tokens. A host hit counts as free. At the 1 ms per page the replay assumed, a
+125K-token hit costs about 0.5 s against tens of seconds of prefill, so this is the
+right side of the error, but the device probe (checklist step 3) decides.
+
+## Offloading with speculative decoding
+
+Question: does the host tier stay correct when DSpark verifies drafts under DCP? Two
+places answered it differently. `_validate_dcp_config` refused every speculative
+method under DCP (`platform.py`, "DCP ownership is computed from one active
+position per request"). The DSpark branch replaced that gate with
+`_dcp_spec_allowed`, which lets DSpark run with DCP on a target whose model class
+sets `supports_dcp_row_verify` (Ergo verifies a block as one-token rows, each with
+its own position and owner rank). Merged, DSpark with the host tier would have
+passed without any check of the offloading side. This section is that check.
+
+What the connector touches: the paged KV of the target's four groups, by block id,
+in the registered regions. What DSpark keeps outside it, and what it writes into it:
+
+| DSpark state | Where | Offloading consequence |
+| --- | --- | --- |
+| Draft KV | A per-slot ring on the device, `[slots + 1, window + block, kv heads, head dim]` per draft layer, allocated by the drafter (`dspark_model.allocate_ring`), not in vLLM's paged cache; `DSparkProposer.validate_same_kv_cache_group` says the drafter keeps no layers there | The connector never registers it, so it is never copied. No draft KV group exists to offload |
+| Ring slot clear | `DSparkProposer._slot_for` clears the slot (`free_slot`) when a request gets its slot at its first proposal; slots return at finish and at preemption (`release_for_step`) | Independent of a load: a request is proposed for only after its prefill, and a host load happens before the request's first scheduled prefill step. The slot clear touches the ring only |
+| Verify rows | K + 1 one-token rows write target KV at positions `n - 1 .. n - 1 + K`, `n` = confirmed tokens; the scheduler rolls `num_computed_tokens` back by the rejected count in `update_from_output` | A store takes a chunk only if it has a key, and a key exists only for confirmed tokens (a block hash). So a stored chunk ends at or below `n`, and position `n - 1` is the row 0 of the same step (the confirmed token, correct whatever the drafts do). The store itself runs at the start of the next step, after the rollback. Upstream also clamps a finished request to `num_tokens - 1` ("under spec decode it holds a rejected draft's KV") |
+| Draft rows beyond `n` | Target KV above the confirmed length, rewritten by the next step | In no hashed block, so never stored |
+
+So the stored KV is the KV of confirmed tokens, as without drafts. The load side
+sees nothing different: the hit is a multiple of 256 and the request computes its
+tail, then drafts from the first decode step.
+
+What is not safe for free:
+
+1. The draft context after a hit. The drafter builds its context rows from the
+   target's auxiliary hidden states of the tokens the target computes in a step. A
+   host hit (like an HBM prefix hit today) computes none for the cached prefix, so
+   the ring holds only the rows of the new tail and the drafter sees a much shorter
+   context than a cold run. Output stays correct, because the target verifies every
+   draft, but acceptance length drops after a hit. `_slot_for` already says so for
+   the HBM hit ("a prefix-cache hit leaves the new request's first positions
+   unwritten"). The host tier raises the share of tokens served from cache, so it
+   raises the share of requests that start with an empty ring. The size of the
+   effect is not measured; the device checklist (step 9) measures acceptance length
+   with and without a hit. A cap on the hit at `prompt - window` would trade the
+   hit for the context; it is not built.
+2. Chunk alignment. DSpark takes drafting slots out of the scheduler's chunk
+   budget (2048 - 6), so a chunk after a 256-aligned start could end off the
+   stride. Branch `dspark-prefix-align` (97a3a33) fixes this for prompt chunks and
+   the second turn of a prefix hit; the host hit ends on the same stride (256), so
+   the same fix applies and is required for the combination. It is not in the
+   offloading branch; the integration branch must carry it.
+3. Async scheduling. DSpark with DCP runs synchronous (`_dcp_spec_sync_scheduling`).
+   The copy modes are independent of this: DCP allows `sync` copies only, and the
+   drain handles either scheduling mode.
+4. Preemption and abort while a copy runs, an evict while a load is pending: not
+   tested without drafts either ("Not tested").
+
+Decision (C9): support it, by structure and by the tests below, and refuse every
+other method. `_validate_dcp_offloading_config` refuses a speculative method other
+than `dspark` with a message that names the method and the three ways out (DSpark,
+no offloading connector, no speculative decoding). Whether DCP allows DSpark on the
+target stays the single decision of the DCP gate: in this branch that gate still
+refuses every method ("DCP does not support speculative decoding"), so a DSpark
+server with the host tier is refused at start-up here, and passes the offloading
+check once the DSpark branch replaces the gate. The test that pins the old gate is
+skipped when `_dcp_spec_allowed` exists. EAGLE3, DFlash and MTP keep draft layers
+in the paged cache or verify without the row layout; none was checked with the host
+tier, so they are refused.
+
+CPU tests (`test_offloading_dcp_spec.py`, `test_offloading_dcp_platform.py`):
+`SpecRig` gives each decoding request K = 7 drafts per step and a fixed acceptance
+cycle (0, 3, 7, 1, 5), so the scheduler rolls `num_computed_tokens` back. Checked:
+a speculative run stores exactly the chunks that a plain run of the same tokens
+stores; no stored chunk ends above the confirmed length when its job is built, or
+above `num_computed_tokens` after that step's rollback; the final tail of a finished
+request stays below `num_tokens - 1`; a replay after an HBM eviction hits up to the
+aligned boundary and then runs to the end with drafts. These tests use vLLM's
+scheduler and the real host manager; they do not run the DSpark drafter, the verify
+kernels or a device copy.
+
+## Copy log
+
+The device bandwidth probe (checklist step 3) reads its numbers from the worker log
+(C11). `NeuronCPUOffloadingWorker` counts what its copies moved (`_XferStats`: jobs,
+device blocks, device copy calls, bytes, seconds, per direction), and the connector
+worker writes one info line when a step has copied something, at the end of
+`start_kv_transfers`:
+
+```text
+kv-offload step=<n> rows=<scheduled requests> decode_rows=<of them past their prompt>
+  load: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  store: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  drain_ms=.. hook_ms=.. decode_stall_ms=..
+```
+
+- `calls` are device copy calls (one per run of device-contiguous blocks, per
+  region); `blocks` are block ids copied (all regions of a block count once);
+  `ms_block` is the copy time per block, the "per page" cost of the replay.
+- `ms` is the time of the copies themselves. `MiB_s` is per rank, not summed.
+- `hook_ms` is how long the step's connector hooks held the engine thread
+  (`handle_preemptions` and `start_kv_transfers`: the drain of the in-flight output,
+  the deferred stores of the previous step, this step's loads and any flush wait).
+  `drain_ms` is the part spent reading the in-flight output back.
+  `decode_stall_ms` is `hook_ms` when the step also carries decode rows, else 0: in
+  sync mode those rows' tokens come out that much later. `rows` and `decode_rows`
+  are stamped on the connector metadata by the scheduler side
+  (`NeuronOffloadingConnector.build_connector_meta`, before the scheduler advances
+  `num_computed_tokens`); a metadata without them prints `?`.
+- Once a minute, while copies happen, a `kv-offload totals` line gives the same
+  fields summed over the run.
+- Async-mode copies run on the transfer thread; they are counted in the step that
+  reaped them, with the DMA op count as `calls`, and their `ms` is not a stall.
+- Cost: two `perf_counter` reads per hook and one lock per job; no line on a step
+  without copies.
 
 ## Risks and open points
 
@@ -499,6 +653,24 @@ comparison of the cold run and the host-hit run.
 Date: 2026-12-12. Branch `feat/host-kv-offload-dcp`, based on
 `sync/vllm-neuron-0.32`. Nothing in this document has run on a device.
 
+### O1 preparation (branch `offload-o1-prep`, 2026-12-14)
+
+- 199 offloading tests pass (`test_offloading_*` in `test/unit/vllm`: worker 20,
+  registration 21, scheduler 85, platform 30, cpu-mode sync 3, speculative 24, copy
+  log 16), and 77 in `test_scheduler_ttft_guard.py`. `test/unit/core` plus
+  `test/unit/vllm` together pass (about 475 tests).
+- The tiny end-to-end test (`ERGO_E2E_OFFLOAD=1 pytest -m slow
+  contrib/models/ergo/test/unit/test_tiny_e2e_offload.py`, needs `ergo_neuron` on
+  `PYTHONPATH`, as `scripts/cpu-tests.sh` of the CPU-tests branch sets it) ran in this
+  tree: 3 passed in 578 s on a loaded 16-core box. Control: 0 cached tokens after the
+  fillers. Host run: 448 cached tokens on the fourth send, as the HBM hit, same
+  tokens, bitwise equal logits; 524288 load bytes and 3670016 store bytes. The model
+  is the tiny Ergo with hidden size 2048 and MoE intermediate size 1024; no
+  `moe_tkg` assertion fired. Not checked: that every MoE call took the kernel path
+  (no path probe in this test).
+- The copy log appears in that run: 116 `kv-offload step=` lines; one load line shows
+  8 blocks, 32 calls, 0.25 MiB. Rates on CPU memory say nothing about the device.
+
 ### What works on the CPU
 
 - The 127 offloading tests in `test/unit/vllm/test_offloading_dcp_*.py` pass.
@@ -581,8 +753,9 @@ the next step.
    in BF16 and in the FP8 layout.
 3. Bandwidth probe. Time a store and a load of a known number of blocks per rank
    (for example 1,024 global blocks and the matching sliding tails) with
-   `verify` off. Report bytes per second per rank and in total, and the
-   per-block call rate. A 125K hit is up to 17 thousand copy calls per rank, so
+   `verify` off. Read it from the `kv-offload step=` lines ("Copy log"): `MiB_s`,
+   `ms_block` and `calls` per direction, and `hook_ms` for the step. Report bytes per
+   second per rank and in total, and the per-block call rate. A 125K hit is up to 17 thousand copy calls per rank, so
    the probe decides whether sync mode can show a gain or whether batched copies
    are needed first.
 4. Byte-identity cycle with `"verify": true` and `"verify_host_hash": true`:
@@ -602,12 +775,17 @@ the next step.
    token ids must be equal. Run it also with the tier off, as the reference.
 6. Decode stall. Run a decode load and send a long prompt that hits the host
    tier; record the p90 inter-token latency of the running decodes during the
-   load.
+   load, and `decode_stall_ms` of the steps that loaded.
 7. A/B at concurrency 24 for one hour: the same trace, tier off against tier on
    (same flags otherwise). Report p90 tokens per second per user, total tokens
    per second per chip, and the host hit rate. Stop at the first mismatch in
    step 4 or 5.
 8. Repeat steps 4 and 5 in the FP8 layout after the FP8 branch is merged.
+9. With DSpark (after the DSpark and offloading branches are merged): greedy identity
+   as in step 5 with drafts on, and the mean acceptance length of a request that
+   starts from a host hit against the same request cold. A lower length after a hit
+   is expected (point 1 of "Offloading with speculative decoding"); the number
+   decides whether a hit cap is worth building.
 
 ### Serve flags
 

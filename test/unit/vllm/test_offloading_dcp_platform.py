@@ -122,8 +122,18 @@ def test_nixl_and_no_connector_are_unchanged():
         ),
         pytest.param(
             make_config(speculative=object()),
-            "DCP does not support speculative decoding",
-            id="speculative",
+            "offloading with DCP supports speculative decoding only with the DSpark",
+            id="speculative-unknown",
+        ),
+        pytest.param(
+            make_config(speculative=SimpleNamespace(method="eagle3")),
+            "only with the DSpark method .speculative method 'eagle3'",
+            id="speculative-eagle3",
+        ),
+        pytest.param(
+            make_config(speculative=SimpleNamespace(method="dflash")),
+            "only with the DSpark method .speculative method 'dflash'",
+            id="speculative-dflash",
         ),
     ],
 )
@@ -164,3 +174,32 @@ def test_the_platform_writes_the_resolved_mode_into_the_extra_config():
     config = make_config(extra={"cpu_bytes_to_use": 1 << 30})
     NeuronPlatform._resolve_neuron_offload_xfer_mode(config)
     assert config.kv_transfer_config.kv_connector_extra_config["xfer_mode"] == "sync"
+
+
+HAS_DSPARK_GATE = hasattr(NeuronPlatform, "_dcp_spec_allowed")
+
+
+def test_dspark_passes_the_offloading_check():
+    """The offloading-specific check lets DSpark through; DCP's own speculative gate decides the rest."""
+    config = make_config(speculative=SimpleNamespace(method="dspark"))
+    NeuronPlatform._validate_dcp_offloading_config(config, config.kv_transfer_config)
+
+
+@pytest.mark.skipif(
+    HAS_DSPARK_GATE, reason="the DSpark branch replaces this gate with _dcp_spec_allowed"
+)
+@pytest.mark.parametrize("connector", ["NeuronOffloadingConnector", "NeuronNixlConnector", None])
+def test_without_the_dspark_branch_dcp_refuses_every_speculative_method(connector):
+    config = make_config(connector, speculative=SimpleNamespace(method="dspark"))
+    with pytest.raises(ValueError, match="DCP does not support speculative decoding"):
+        validate(config)
+
+
+@pytest.mark.parametrize("method", ["eagle3", "dflash", "mtp"])
+def test_the_offloading_message_names_the_method_and_the_fix(method):
+    config = make_config(speculative=SimpleNamespace(method=method))
+    with pytest.raises(ValueError) as error:
+        validate(config)
+    text = str(error.value)
+    assert repr(method) in text
+    assert "remove the CPU offloading connector" in text and "disable speculative" in text

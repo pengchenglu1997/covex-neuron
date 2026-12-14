@@ -235,6 +235,21 @@ While the server serves traffic, check these metrics:
 | `vllm:kv_offload_load_failures` | Failed loads. vLLM computes their tokens instead |
 | `vllm:kv_offload_store_failures` | Failed stores. Their blocks are dropped |
 
+Each worker also logs one info line for every step in which it copied blocks, and a
+totals line once a minute:
+
+```text
+kv-offload step=<n> rows=<requests> decode_rows=<decoding requests>
+  load: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  store: jobs=.. blocks=.. calls=.. MiB=.. ms=.. MiB_s=.. ms_block=..
+  drain_ms=.. hook_ms=.. decode_stall_ms=..
+```
+
+`MiB_s` and `ms_block` are the copy rate of one rank and the copy time per block.
+`hook_ms` is how long the step's offloading hooks held the engine thread, and
+`decode_stall_ms` is the same time when the step also had decoding requests. See
+"Copy log" in the [design for DCP](../design/vllm/cpu-kv-offloading-dcp.md).
+
 To check the copies byte for byte on a test server, set `"verify": true` in
 `kv_connector_extra_config`. Each worker then logs
 `offload verify: device=... totals ...`, and `offload verify mismatch` for a

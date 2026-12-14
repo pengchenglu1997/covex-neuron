@@ -530,6 +530,49 @@ class _NrtaJob:
     submit_thread: str = ""
 
 
+class _XferDirection:
+    """Copy totals of one direction (host to device = load, device to host = store)."""
+
+    __slots__ = ("jobs", "blocks", "calls", "num_bytes", "seconds")
+
+    def __init__(self) -> None:
+        self.jobs = 0
+        self.blocks = 0
+        self.calls = 0
+        self.num_bytes = 0
+        self.seconds = 0.0
+
+
+class _XferStats:
+    """What the copies of a worker moved since the last ``take``: per direction the
+    jobs, device blocks, device copy calls (0 where the mode does not count them),
+    bytes and seconds of the copies themselves. Filled by the thread that copies
+    and read by the connector worker once per engine step, so a lock guards it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._load = _XferDirection()
+        self._store = _XferDirection()
+
+    def add(
+        self, to_host: bool, blocks: int, calls: int, num_bytes: int, seconds: float
+    ) -> None:
+        with self._lock:
+            direction = self._store if to_host else self._load
+            direction.jobs += 1
+            direction.blocks += blocks
+            direction.calls += calls
+            direction.num_bytes += num_bytes
+            direction.seconds += seconds
+
+    def take(self) -> tuple[_XferDirection, _XferDirection]:
+        """Return (load, store) totals and start counting again."""
+        with self._lock:
+            load, store = self._load, self._store
+            self._load, self._store = _XferDirection(), _XferDirection()
+        return load, store
+
+
 class _StagingPool:
     """A fixed host arena for runs whose host blocks are not consecutive.
 
@@ -1151,6 +1194,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             seen_storages.add(storage_ptr)
             self._fence_views.append(device_tensor[0, 0:1])
 
+        self.xfer_stats = _XferStats()
         self.verify = verify
         # Distinct regions of each KV cache group; aliased regions once.
         self._group_regions = [
@@ -1576,6 +1620,9 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         if not to_host:
             _device_synchronize()
         elapsed = time.monotonic() - start
+        self.xfer_stats.add(
+            to_host, len(device_block_ids), device_calls, num_bytes, elapsed
+        )
         if self.verify or self.verify_host_hash:
             groups = []
             offset = 0
@@ -2097,6 +2144,14 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             transfer_size=job.num_bytes,
             transfer_time=reaped - job.submit_start,
         )
+        if not job.failed:
+            self.xfer_stats.add(
+                job.to_host,
+                job.num_blocks,
+                job.dma_ops,
+                job.num_bytes,
+                reaped - job.submit_start,
+            )
         if self.verify_host_hash and result.success:
             # A store's staged rows are scattered (_nrta_retire) before this.
             self._host_hash_job(job.job_id, job.to_host, job.groups)
@@ -2609,6 +2664,64 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
             )
 
 
+def _direction_fields(direction: _XferDirection) -> tuple:
+    """(jobs, blocks, calls, MiB, ms, MiB/s, ms per block) of one direction."""
+    mib = direction.num_bytes / (1 << 20)
+    ms = direction.seconds * 1e3
+    rate = mib / direction.seconds if direction.seconds > 0 else 0.0
+    per_block = ms / direction.blocks if direction.blocks else 0.0
+    return (direction.jobs, direction.blocks, direction.calls, mib, ms, rate, per_block)
+
+
+class _StepTotals:
+    """Copy totals of the whole run, logged once a minute while copies happen."""
+
+    LOG_EVERY_S = 60.0
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._clock = clock
+        self.load = _XferDirection()
+        self.store = _XferDirection()
+        self.hook_seconds = 0.0
+        self.stall_seconds = 0.0
+        self.steps = 0
+        self.copy_steps = 0
+        self._logged_at: float | None = None
+
+    def add(self, load, store, hook_seconds: float, stall_seconds: float) -> None:
+        for total, new in ((self.load, load), (self.store, store)):
+            total.jobs += new.jobs
+            total.blocks += new.blocks
+            total.calls += new.calls
+            total.num_bytes += new.num_bytes
+            total.seconds += new.seconds
+        self.hook_seconds += hook_seconds
+        self.stall_seconds += stall_seconds
+        self.steps += 1
+        self.copy_steps += bool(load.jobs or store.jobs)
+
+    def maybe_log(self, step_no: int) -> None:
+        now = self._clock()
+        if self._logged_at is None:
+            self._logged_at = now
+            return
+        if now - self._logged_at < self.LOG_EVERY_S or not self.copy_steps:
+            return
+        self._logged_at = now
+        logger.info(
+            "kv-offload totals after %d steps (%d with copies): "
+            "load: jobs=%d blocks=%d calls=%d MiB=%.2f ms=%.1f MiB_s=%.0f ms_block=%.3f "
+            "store: jobs=%d blocks=%d calls=%d MiB=%.2f ms=%.1f MiB_s=%.0f ms_block=%.3f "
+            "hook_ms=%.1f decode_stall_ms=%.1f",
+            step_no,
+            self.copy_steps,
+            *_direction_fields(self.load),
+            *_direction_fields(self.store),
+            self.hook_seconds * 1e3,
+            self.stall_seconds * 1e3,
+        )
+
+
 class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
     """Registers Neuron's K/V slabs as two regions per layer, and drains the
     runner's in-flight async output before any step that copies."""
@@ -2636,6 +2749,13 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
         self._load_block_ids: dict[int, list[int]] = {}
         self._load_error_block_ids: set[int] = set()
         self._failed_recving: set[str] = set()
+        # Per-step copy log (see _log_step_copies): the time this step's connector
+        # hooks have held the engine thread so far, the steps counted, and the
+        # totals of the run for the once-a-minute line.
+        self._hook_seconds = 0.0
+        self._drain_seconds = 0.0
+        self._step_no = 0
+        self._totals = _StepTotals()
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Upstream's ``get_finished``, which asserts success, plus failed jobs.
@@ -2768,19 +2888,69 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
 
     def handle_preemptions(self, kv_connector_metadata) -> None:
         # Submits the stores deferred from the previous step.
+        started = time.perf_counter()
         self._drained_this_step = False
         self._drain_before_copies(kv_connector_metadata)
+        self._drain_seconds += time.perf_counter() - started
         super().handle_preemptions(kv_connector_metadata)
+        self._hook_seconds += time.perf_counter() - started
 
     def start_kv_transfers(self, metadata) -> None:
         # Submits any stores still deferred, then this step's loads.
+        started = time.perf_counter()
         for job_id, entry in metadata.load_jobs.items():
             dst_spec = getattr(entry, "dst_spec", None)
             if dst_spec is not None:
                 self._load_block_ids[job_id] = [int(b) for b in dst_spec.block_ids]
+        drain_started = time.perf_counter()
         self._drain_before_copies(metadata)
+        self._drain_seconds += time.perf_counter() - drain_started
         super().start_kv_transfers(metadata)
         self._stores_deferred = False
+        self._hook_seconds += time.perf_counter() - started
+        self._log_step_copies(metadata)
+
+    def _log_step_copies(self, metadata) -> None:
+        """One info line for a step in which copies ran: calls, bytes, ms, stall.
+
+        Read the device copy bandwidth from these lines (``MiB_s`` and ``ms_block``
+        per direction). ``hook_ms`` is how long the step's connector hooks held the
+        engine thread, which includes a drain of the in-flight output (``drain_ms``)
+        and, in sync mode, every copy of the step. ``decode_stall_ms`` is the same
+        time when the step also carried decode rows (``decode_rows`` is stamped on
+        the metadata by the scheduler side), else 0: those rows' tokens come out
+        that much later. Async-mode copies run on their own thread and are counted
+        by the step in which they were reaped, so their ms is not stall.
+        """
+        hook_seconds, drain_seconds = self._hook_seconds, self._drain_seconds
+        self._hook_seconds = self._drain_seconds = 0.0
+        self._step_no += 1
+        worker = getattr(self, "worker", None)
+        stats = getattr(worker, "xfer_stats", None)
+        if stats is None:
+            return
+        load, store = stats.take()
+        decode_rows = getattr(metadata, "decode_rows", None)
+        rows = getattr(metadata, "num_rows", None)
+        stall = hook_seconds if decode_rows else 0.0
+        totals = self._totals
+        totals.add(load, store, hook_seconds, stall)
+        if load.jobs or store.jobs:
+            logger.info(
+                "kv-offload step=%d rows=%s decode_rows=%s "
+                "load: jobs=%d blocks=%d calls=%d MiB=%.2f ms=%.1f MiB_s=%.0f ms_block=%.3f "
+                "store: jobs=%d blocks=%d calls=%d MiB=%.2f ms=%.1f MiB_s=%.0f ms_block=%.3f "
+                "drain_ms=%.1f hook_ms=%.1f decode_stall_ms=%.1f",
+                self._step_no,
+                "?" if rows is None else rows,
+                "?" if decode_rows is None else decode_rows,
+                *_direction_fields(load),
+                *_direction_fields(store),
+                drain_seconds * 1e3,
+                hook_seconds * 1e3,
+                stall * 1e3,
+            )
+        totals.maybe_log(self._step_no)
 
     def prepare_store_kv(self, metadata) -> None:
         super().prepare_store_kv(metadata)
@@ -3227,6 +3397,75 @@ class NeuronOffloadingConnector(OffloadingConnector):
             return config.alignment_tokens
         return max(group.tokens_per_chunk for group in config.kv_group_configs)
 
+    def _aligned_lookup(self, request, num_computed_tokens: int, run) -> tuple:
+        """Run ``run(max_new)`` until its hit ends on ``hit_alignment``.
+
+        ``run`` is the upstream lookup (``get_num_new_matched_tokens``) or the
+        side-effect-free one of ``peek_host_hit``. Returns ``(hit, load_async)``.
+        """
+        scheduler = self.scheduler
+        align = self.hit_alignment
+        sliding = bool(scheduler._sliding_window_groups)
+        # Upstream's bound by the groups this connector does not offload.
+        group_cap = self._max_loadable_tokens(request, num_computed_tokens)
+        bound = (request.num_tokens - 1) // align * align
+        hit: int | None = 0
+        load_async = False
+        for _ in range(_MAX_HIT_LOOKUPS):
+            room = bound - num_computed_tokens
+            # Nothing past the last aligned boundary can be reused. The lookup still
+            # runs (with no room): it sets up the request's offload state.
+            max_new = room + (1 if sliding else 0) if room >= align else 0
+            if group_cap is not None:
+                max_new = min(max_new, group_cap)
+            hit, load_async = run(max_new)
+            if not hit:
+                break
+            end = num_computed_tokens + hit
+            if end % align == 0 and end <= bound:
+                break
+            bound = min(bound, end) // align * align
+        else:
+            # No settled boundary: compute the tokens, and leave the request's
+            # offload state as for a miss.
+            hit, load_async = run(0)
+        return hit, load_async
+
+    def peek_host_hit(self, request, num_computed_tokens: int) -> int:
+        """Host-tier tokens past ``num_computed_tokens`` that a load would give now.
+
+        For the scheduler's waiting order: the same aligned hit as
+        ``get_num_new_matched_tokens``, with no effect on a later real lookup. It
+        does not reset the request's block ids, count a lookup event or latency
+        sample, take or clear the failed-load flag, or note a deferred lookup, and
+        it leaves ``num_locally_computed_tokens`` as it found it. The manager's
+        ``lookup`` reads the host index only. A pending or deferred lookup, a
+        request with transfers of its own, a request that skips the prefix cache
+        and a request the connector does not know give 0. Partial-tail hits are not
+        counted (a lower bound; the feature is off under DCP).
+        """
+        scheduler = self.scheduler
+        status = scheduler._req_status.get(request.request_id)
+        if (
+            status is None
+            or status.transfer_jobs
+            or request.skip_reading_prefix_cache
+            or request.request_id in self._failed_load_requests()
+        ):
+            return 0
+        saved = status.num_locally_computed_tokens
+        try:
+            status.update_offload_keys()
+            status.num_locally_computed_tokens = num_computed_tokens
+
+            def run(max_new: int) -> tuple[int | None, bool]:
+                return scheduler._lookup_complete_chunks(status, max_new), False
+
+            hit, _ = self._aligned_lookup(request, num_computed_tokens, run)
+        finally:
+            status.num_locally_computed_tokens = saved
+        return int(hit or 0)
+
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -3244,41 +3483,40 @@ class NeuronOffloadingConnector(OffloadingConnector):
         in ``_MAX_HIT_LOOKUPS`` runs computes its tokens.
         """
         scheduler = self.scheduler
-        align = self.hit_alignment
-        sliding = bool(scheduler._sliding_window_groups)
-        # Upstream's bound by the groups this connector does not offload.
-        group_cap = self._max_loadable_tokens(request, num_computed_tokens)
-        bound = (request.num_tokens - 1) // align * align
-        hit: int | None = 0
-        load_async = False
-        for _ in range(_MAX_HIT_LOOKUPS):
-            room = bound - num_computed_tokens
-            # Nothing past the last aligned boundary can be reused. The lookup still
-            # runs (with no room): it sets up the request's offload state.
-            max_new = room + (1 if sliding else 0) if room >= align else 0
-            if group_cap is not None:
-                max_new = min(max_new, group_cap)
-            hit, load_async = scheduler.get_num_new_matched_tokens(
+
+        def run(max_new: int) -> tuple[int | None, bool]:
+            return scheduler.get_num_new_matched_tokens(
                 request, num_computed_tokens, max_num_new_tokens=max_new
             )
-            if not hit:
-                break
-            end = num_computed_tokens + hit
-            if end % align == 0 and end <= bound:
-                break
-            bound = min(bound, end) // align * align
-        else:
-            # No settled boundary: compute the tokens, and leave the request's
-            # offload state as for a miss.
-            hit, load_async = scheduler.get_num_new_matched_tokens(
-                request, num_computed_tokens, max_num_new_tokens=0
-            )
+
+        hit, load_async = self._aligned_lookup(request, num_computed_tokens, run)
         self._note_lookup(request.request_id, hit)
         if hit is not None and request.request_id in self._failed_load_requests():
             # A retry after a failed load computes the tokens (see _failed_load_requests).
             self._failed_load_requests().discard(request.request_id)
             return 0, False
         return hit, bool(hit) and load_async
+
+    def build_connector_meta(self, scheduler_output):
+        """Upstream's metadata, plus the step's row counts for the worker's copy log.
+
+        ``num_rows`` is the number of requests the step schedules and ``decode_rows``
+        those past their prompt (decoding or verifying drafts). Read before the
+        scheduler advances ``num_computed_tokens``. Only the log uses them.
+        """
+        meta = super().build_connector_meta(scheduler_output)
+        scheduler = self.connector_scheduler
+        statuses = getattr(scheduler, "_req_status", {})
+        decode_rows = 0
+        for req_id in scheduler_output.num_scheduled_tokens:
+            status = statuses.get(req_id)
+            if status is not None and (
+                status.req.num_computed_tokens >= status.req.num_prompt_tokens
+            ):
+                decode_rows += 1
+        meta.num_rows = len(scheduler_output.num_scheduled_tokens)
+        meta.decode_rows = decode_rows
+        return meta
 
     def populate_host_tier(self) -> None:
         """Make the host tier resident; see ``NeuronCPUOffloadingSpec.populate_host_tier``.

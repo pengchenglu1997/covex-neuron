@@ -736,6 +736,24 @@ class NeuronScheduler(Scheduler):
             return False
         return not getattr(req, "skip_reading_prefix_cache", False)
 
+    def _host_hit_tokens(self, req, hbm_hit_tokens: int) -> int:
+        """Tokens of req that a host-tier load would supply past its HBM hit.
+
+        Asks each KV connector (or MultiConnector child) that has ``peek_host_hit``;
+        it reads the host index and changes no state. 0 without such a connector.
+        Used only to order the waiting queue: the base scheduler still asks the
+        connector for the real hit at admission, so output does not change.
+        """
+        if self.connector is None:
+            return 0
+        children = getattr(self.connector, "_connectors", None) or [self.connector]
+        total = 0
+        for child in children:
+            peek = getattr(child, "peek_host_hit", None)
+            if callable(peek):
+                total += int(peek(req, hbm_hit_tokens) or 0)
+        return min(total, max(req.num_prompt_tokens - hbm_hit_tokens, 0))
+
     def _run_optional(self, name: str, fn) -> None:
         """Run one of the optional TTFT features. If it raises, log it once and
         turn the feature off for the rest of the run instead of failing the
@@ -757,8 +775,10 @@ class NeuronScheduler(Scheduler):
         after any request waiting waiting_order_age_s or more (oldest first).
         aged_cost: by uncached tokens minus waiting_order_boost x seconds
         waited. Requests that have started or been preempted, grammar waiters and deferred requests keep their
-        place at the front. A request's uncached count is looked up at most
-        every 5 s (one lookup walks its block hashes)."""
+        place at the front. A request's uncached count is its prompt minus its
+        HBM prefix hit minus the host-tier hit past it (``peek_host_hit`` of the
+        KV connector, when there is one). It is looked up at most every 5 s (one
+        lookup walks its block hashes)."""
         if self._eviction_log is not None:
             # Flags of an earlier pass are stale once this step skips the pass.
             self._eviction_log.note_waiting_order({})
@@ -795,6 +815,8 @@ class NeuronScheduler(Scheduler):
                     hit_tokens = manager.coordinator.find_longest_cache_hit(
                         req.block_hashes, req.num_tokens - 1
                     )[1]
+                    # A host-tier hit past the HBM hit is not computed either.
+                    hit_tokens += self._host_hit_tokens(req, hit_tokens)
                 entry = (req.num_prompt_tokens - hit_tokens, now)
             live[req.request_id] = entry
         self._uncached_tokens = live
@@ -861,6 +883,8 @@ class NeuronScheduler(Scheduler):
                 or not self._lookup_enabled(req)
             ):
                 continue
+            # HBM blocks only: a host-tier hit is loaded into new blocks at admission,
+            # so there is nothing in the free queue to protect for it.
             hit = manager.coordinator.find_longest_cache_hit(
                 req.block_hashes, req.num_tokens - 1
             )

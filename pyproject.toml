@@ -48,7 +48,14 @@ vllm_neuron = ["py.typed", "**/*.json", "model/llama3/LICENSE"]
 include = ["vllm_neuron", "vllm_neuron.*"]
 
 [tool.pytest.ini_options]
-testpaths = ["test/unit", "test/vllm_neuron"]
+testpaths = ["test/unit", "test/vllm_neuron", "contrib/models/ergo/test/unit"]
+# The default run is the one that needs no Neuron device and finishes in minutes. Tests marked "device" or "slow" are
+# left out; select them with `-m device` / `-m slow` (scripts/cpu-tests.sh runs the CPU groups, and `e2e` for "slow").
+addopts = "-m 'not device and not slow'"
+markers = [
+    "device: needs Neuron devices (and usually a checkpoint); never part of the CPU test set",
+    "slow: runs for minutes on CPU (for example the tiny end-to-end engine test); left out of the default run",
+]
 python_files = ["test_*.py", "*_test.py", "*_tests.py"]
 python_classes = "Test*"
 python_functions = "test_*"
@@ -113,6 +120,8 @@ extend-select = ["G004", "TID251"]
 # E721/E722: Type comparisons and bare except (legacy patterns)
 "vllm_neuron/*" = ["E741", "F841", "E402", "E701", "E711", "E712", "E721", "E722", "G004"]
 "test/vllm_neuron/*" = ["E741", "F841", "E402", "E701"]
+# Ergo tests use the model's own dimension names (I, H, E)
+"contrib/models/ergo/test/*" = ["E741"]
 "examples/vllm_neuron/*" = ["F841"]
 # The FSx step of get_model_checkpoint, and its tests
 "test/utils/storage/checkpoints.py" = ["TID251"]
