@@ -95,6 +95,31 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 
+### HBM budget before a start, headroom check after it
+
+`gpu_memory_utilization` fixes the KV pool but not the memory the compiled graphs, scratchpad and rings need, so a
+configuration can pass the start-up probe and still fail while loading graphs (several `num_seqs` buckets x three
+context buckets x the DSpark graphs) or on the first large decode. Two tools in `tools/` check this without guessing:
+
+```bash
+# On any machine, no device: per-core bytes by category and a fits / does-not-fit verdict with the margin.
+python3 contrib/models/ergo/tools/hbm_budget.py --mem 0.78 --spec dspark \
+    --additional-config '{"neuron_config": {"num_seqs_buckets": [32], "decode_context_length_buckets": [65536, 262144]}}'
+python3 contrib/models/ergo/tools/hbm_budget.py --calibrate    # reproduce the logged starts it was built from
+
+# On the box, after the server is ready: send the largest shapes and read the device memory.
+python3 contrib/models/ergo/tools/hbm_headroom.py --url http://localhost:8000 --batch 32 --log /path/server.log
+```
+
+`hbm_budget.py` takes weights, the DSpark ring and the KV block count and "KV cache size" tokens from the serving
+settings with the same rules the worker and vLLM use (they match the logged values of six past starts exactly), and
+takes the compiled-graph cost from `tools/hbm_calibration.json`: the memory tables the runtime printed at three
+allocation failures, averaged per graph (within about 3 % on those runs). A graph of a shape not seen in those
+tables can cost more; treat a margin under 0.5 GiB as tight. `hbm_headroom.py` reads the driver's per-core counters
+(or a neuron-monitor report) before and after a long prompt, a full batch, and a full batch with one long context,
+and exits 1 when the fullest logical core has under 0.5 GiB free, a request fails, or the log shows an allocation error.
+Update the calibration file when a new start prints a memory table.
+
 ### FP8 KV cache
 
 FP8 KV has not been run on Trainium with Ergo; the tested configuration is BF16 (`--kv-cache-dtype auto`). The factory
