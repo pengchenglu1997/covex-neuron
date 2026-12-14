@@ -20,6 +20,20 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 
 
 NUM_LAYERS_ENV = "VLLM_NEURON_ERGO_NUM_LAYERS"
+ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
+
+
+def last_layer_attn_only() -> bool:
+    """True when ``VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY=1``: the last built layer stops
+    after its attention block (its MLP is skipped). Together with ``NUM_LAYERS`` this
+    puts the model output at any stage boundary, for the layer trace tool. Debug only:
+    the output is not that of the full model."""
+    raw = os.environ.get(ATTN_ONLY_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise ValueError(f"{ATTN_ONLY_ENV}={raw!r} must be 1 or 0")
 
 
 def layer_limit(total: int) -> int:

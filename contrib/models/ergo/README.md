@@ -94,7 +94,43 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_NUM_LAYERS` | unset | `N` builds and loads only the first N decoder layers (same layer pattern: N=4 has three sliding-window layers and one global layer, one dense and three MoE), then the final norm and LM head. For a bring-up server that starts in minutes with the real weights, a small KV pool and the same code path. Later layers are never read. Output is not that of the full model; never use it for results. Must be set in the environment of every vLLM process; the shard cache is keyed by layer count |
+| `VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY` | `0` | `1` makes the last built layer stop after its attention block (its MLP is skipped), so with `VLLM_NEURON_ERGO_NUM_LAYERS` the logits read the hidden state at any attention or layer output. For the layer trace below; output is not that of the full model |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
+
+### Layer trace: where two runs first differ
+
+To find the first layer and stage where two device runs of the same prompt disagree (for example FP8 against BF16
+global-layer KV), compare the logits of truncated models. The model forward is compiled and the runner returns only the
+sampled logits, so the trace reads those: `VLLM_NEURON_ERGO_NUM_LAYERS=N` keeps the first N layers, and
+`VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY=1` also skips the MLP of layer N-1. Final norm and LM head then read the hidden state
+after the attention of layer N-1 (`attn`) or after the whole layer (`mlp`). Nothing changes with both variables unset.
+
+With decode context parallelism the model needs a global layer, so N must be at least 4 on the real model (layer 3 is the
+first global layer). Sliding-window layers keep BF16 KV in both FP8 and BF16 runs, so an FP8-against-BF16 sweep can first
+differ at layer 3.
+
+Start one server per (run, N, stage) with the usual command plus `--max-logprobs 20`, and query it:
+
+```bash
+python3 contrib/models/ergo/tools/layer_trace.py collect --url http://localhost:8000 --model ergo-l4 \
+    --label fp8 --layers 4 --stage attn --out traces/fp8     # writes traces/fp8/L4_attn.json
+```
+
+`--stage attn` is for a server started with `VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY=1`, `--stage mlp` for one without it.
+The default prompts are fixed token-id lists of 300, 1200 and 3000 tokens (inside the window, past it, and over a
+second 2048-token prefill chunk), each asked for 4 greedy tokens: step 0 is the prefill's last position, steps 1 to 3 are decode
+steps. Run the same command on the other configuration (`--out traces/bf16`), then:
+
+```bash
+python3 contrib/models/ergo/tools/layer_trace.py compare --a traces/bf16 --b traces/fp8 --threshold 0.02
+```
+
+The report has one line per (N, stage) point, in pipeline order, with the relative logit error of the prefill and decode
+steps (`||a-b|| / ||a-mean(a)||` over the token ids both runs list), whether the top-1 token agrees, and the first point
+above the threshold, with the case, the position and the prefill chunk it came from. Before reading a difference, run one
+configuration twice at the same point (`--out traces/bf16b`) and compare the two: that is the noise floor of the device.
+Steps after the first token mismatch are not compared, since their contexts differ. The tool sees only the last position
+of each prompt per step, so the position resolution is the set of prompt lengths.
 
 ### FP8 KV cache
 
