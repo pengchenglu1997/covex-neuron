@@ -65,6 +65,11 @@ _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
 # (FP8 -> BF16 is exact; the scale divides only when it is not 1). Off restores the
 # packed-FP8 kernel read. Read once: a compiled graph keeps the path of its trace.
 _FP8_PREFILL_BF16 = os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_BF16", "1") == "1"
+# With the BF16 prefill copy on, convert only the blocks the request's block table names
+# (index_select, table remapped to arange) instead of the whole per-core pool. Output is
+# identical: the kernel reads only table entries. Off by default until a device TTFT
+# comparison shows a gain; a table as large as the pool is never gathered.
+_FP8_PREFILL_GATHER = os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_GATHER", "0") == "1"
 # Decode writes one token per request, so no two live rows share a packed K slot and
 # the two-parity write can be one gather and one scatter (byte-identical cache).
 _FP8_DECODE_ONE_PASS = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS", "1") == "1"
@@ -484,6 +489,26 @@ class ErgoAttention(nn.Module):
         k = k.transpose(3, 4).reshape(nb, heads, half * 2, d)
         return k.contiguous(), v.contiguous()
 
+    def _prefill_bf16_cache_for(self, k_cache, v_cache, block_table):
+        """``_prefill_bf16_cache`` for the blocks of ``block_table`` only.
+
+        Returns (k, v, table): the BF16 copy of the gathered blocks and the table remapped
+        to index them (entry i of the flattened table -> row i; negative entries stay
+        negative, read as the first block would be by ``clamp``). Shapes are static (the
+        table's size), so the graph traces the same for every request. Falls back to the
+        whole pool when the table has at least as many entries as the pool has blocks.
+        """
+        n = block_table.numel()
+        if not _FP8_PREFILL_GATHER or n >= k_cache.shape[0]:
+            k, v = self._prefill_bf16_cache(k_cache, v_cache)
+            return k, v, block_table
+        flat = block_table.reshape(-1).to(torch.int64)
+        ids = flat.clamp(min=0)
+        k, v = self._prefill_bf16_cache(k_cache.index_select(0, ids), v_cache.index_select(0, ids))
+        rows = torch.arange(n, dtype=torch.int64, device=flat.device)
+        table = torch.where(flat < 0, flat, rows).reshape(block_table.shape)
+        return k, v, table.to(block_table.dtype)
+
     def _dequant(self, cache, scale: float):
         if scale != 1.0:
             return (cache.to(torch.float32) / scale).to(self.dtype)
@@ -507,8 +532,15 @@ class ErgoAttention(nn.Module):
         W_out (decode, sliding prefill); k_dequant / v_dequant are the [128, 1]
         dequant tensors segmented_attention_cp multiplies the cache by (global
         prefill), i.e. 1 / scale. Any loader of calibrated scales must use this
-        method so the forms cannot disagree.
+        method so the forms cannot disagree. Scales are rounded to BF16 first and every
+        form is derived from the rounded value. W_out = o_proj_weight / v_scale is still
+        rounded to BF16 per element unless v_scale is a power of two (decode path).
         """
+        # The write-side multiplier is a BF16 tensor (the kernels take it in BF16), so it is
+        # the value every other form must be derived from: with a scale BF16 cannot hold
+        # (0.7), write and read would otherwise disagree by up to 2^-9 relative.
+        k_scale = float(torch.tensor(k_scale, dtype=torch.bfloat16))
+        v_scale = float(torch.tensor(v_scale, dtype=torch.bfloat16))
         self.k_scale = torch.full((1, 1), k_scale, dtype=torch.bfloat16, device=device)
         self.v_scale = torch.full((1, 1), v_scale, dtype=torch.bfloat16, device=device)
         self.k_scale_float, self.v_scale_float = float(k_scale), float(v_scale)
@@ -668,14 +700,17 @@ class ErgoAttention(nn.Module):
                     "packed FP8 KV cache without dequant scales; set them with set_kv_cache_scales"
                 )
             k_cache, v_cache, fp8_packed = self.k_cache, self.v_cache, self.fp8_packed
+            block_tables = md["block_table_tensor"]
             if fp8_packed and _FP8_PREFILL_BF16:
-                k_cache, v_cache = self._prefill_bf16_cache(k_cache, v_cache)
+                k_cache, v_cache, block_tables = self._prefill_bf16_cache_for(
+                    k_cache, v_cache, block_tables
+                )
                 fp8_packed = False
             out = NF.segmented_attention_cp(
                 q=q,
                 k_cache=k_cache,
                 v_cache=v_cache,
-                block_tables=md["block_table_tensor"],
+                block_tables=block_tables,
                 prior_tokens=prior // self.dcp_size if prior is not None else None,
                 block_size=md["block_size"],
                 cp_rank=self.dcp_group.rank_in_group_tensor.reshape(1, 1).to(torch.int32),

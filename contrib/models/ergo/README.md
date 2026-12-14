@@ -93,6 +93,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
+| `VLLM_NEURON_ERGO_FP8_PREFILL_GATHER` | `0` | With FP8 global KV and the BF16 prefill copy, convert only the blocks of the request's block table (`index_select`, table remapped) instead of the whole per-core pool each layer and chunk; same output, no device timing yet |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 
 ### FP8 KV cache

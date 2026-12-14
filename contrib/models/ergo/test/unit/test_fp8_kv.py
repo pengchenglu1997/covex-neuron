@@ -307,6 +307,29 @@ def test_set_kv_cache_scales_keeps_every_form_consistent(k_scale, v_scale):
     assert torch.all(attn.k_dequant == 1.0 / k_scale) and torch.all(attn.v_dequant == 1.0 / v_scale)
 
 
+@pytest.mark.parametrize("scale", [0.7, 1.3, 5.3, 0.1])
+def test_scale_not_representable_in_bf16_write_and_read_agree(scale):
+    """A scale BF16 cannot hold (0.7) must give one value in every form.
+
+    Before: k_scale was the BF16 tensor (0.69921875) while k_scale_float and k_dequant used the
+    exact 0.7, so write * read = 0.7 / 0.69921875 = 1.0011 (up to 2^-9) instead of 1.
+    """
+    attn = types.SimpleNamespace()
+    ErgoAttention.set_kv_cache_scales(attn, scale, scale, "cpu")
+    eff = attn.k_scale.item()
+    assert eff != scale  # BF16 rounded it: the case under test
+    for write, folded, dequant in (
+        (attn.k_scale, attn.k_scale_float, attn.k_dequant),
+        (attn.v_scale, attn.v_scale_float, attn.v_dequant),
+    ):
+        assert write.item() == folded
+        assert abs(dequant[0, 0].item() * write.item() - 1.0) < 2e-7  # FP32 reciprocal
+    x = torch.randn(64, 128, dtype=torch.float32)
+    wrote = x * attn.k_scale.float()
+    read = wrote / attn.k_scale_float
+    assert torch.allclose(read, x, rtol=1e-6, atol=0)
+
+
 # -- --kv-cache-dtype-skip-layers sliding_window: BF16 sliding layers at block 16 ------------------
 
 
