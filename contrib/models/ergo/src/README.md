@@ -14,6 +14,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `mxfp4.py` | Exact MXFP4 → FP8 + per-row scale conversion |
 | `kernels/moe_cte.py` | NKI block-sparse prefill MoE (nkilib's blockwise kernel with two Ergo hooks: ungated ReLU², per-expert RMSNorm) |
 | `kernels/moe_tkg.py` | NKI decode MoE: one loop over the busy experts, FP8 weights read directly |
+| `kernels/moe_tkg_multi.py` | Probe, not used by the model: the decode kernel for more than 32 rows in one call (weights read once per group of 32-row tiles). Simulator-tested only: `test/unit/test_moe_tkg_multi_sim.py` |
 
 ## Feature status
 
