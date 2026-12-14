@@ -13,7 +13,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `moe.py` | Router, expert-parallel routed experts, shared expert; picks the kernel or the torch reference path |
 | `mxfp4.py` | MXFP4 → FP8 (e5m2, or e4m3 with `VLLM_NEURON_ERGO_EXPERT_FP8=e4m3`) + per-row scale conversion; exact for e5m2 |
 | `kernels/moe_cte.py` | NKI block-sparse prefill MoE (nkilib's blockwise kernel with two Ergo hooks: ungated ReLU², per-expert RMSNorm) |
-| `kernels/moe_tkg.py` | NKI decode MoE: one loop over the busy experts, FP8 weights read directly |
+| `kernels/moe_tkg.py` | NKI decode MoE: one loop over the busy experts, FP8 weights read directly. With e5m2 weights it is tested in the NKI simulator (`test/unit/test_expert_e5m2_kernels.py`) and compiled for trn2 and run in BIRSim at every decode row count 1 to 32 and at the 2048-token prefill chunk (`test/unit/test_expert_e5m2_birsim.py`, opt-in `ERGO_RUN_BIRSIM=1`, with `-m slow`); not run on a device |
 
 ## Feature status
 
