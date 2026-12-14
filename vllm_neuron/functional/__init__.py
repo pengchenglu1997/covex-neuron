@@ -6,6 +6,7 @@ from .spec_decode_correction import (
 from .attention.attention_decode_mask import (
     cache_kv_heads,
     gen_attention_decode_mask,
+    gen_dcp_verify_mask,
 )
 from .attention.attention_decode import attention_decode
 from .attention.qkv import qkv_proj
@@ -91,6 +92,7 @@ __all__ = [
     "gpt_oss_mega_decode",
     "gpt_oss_spec_mega_decode",
     "gen_attention_decode_mask",
+    "gen_dcp_verify_mask",
     "get_group_slice_indices",
     "get_local_expert_affinities",
     "hierarchical_all2all_combine_reduce",

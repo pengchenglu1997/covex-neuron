@@ -274,7 +274,7 @@ def test_verify_rows_in_kernel_sized_chunks_equal_token_by_token_decode(per_thre
     one shorter), and the result must still equal token-by-token decode."""
     monkeypatch.setattr(
         ergo_model, "dcp_row_chunks",
-        lambda rows, q_heads, s_prior: [limit] * (rows // limit) + ([rows % limit] if rows % limit else []),
+        lambda rows, q_heads, s_prior, s_active=1: [limit] * (rows // limit) + ([rows % limit] if rows % limit else []),
     )
     calls = []
     real = ergo_model.NF.attention_decode

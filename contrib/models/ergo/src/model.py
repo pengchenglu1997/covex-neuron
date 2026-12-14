@@ -67,50 +67,80 @@ _KERNEL_FA_TILE = 8 * 1024
 _KERNEL_PMAX = 128
 
 
-def dcp_rows_per_kernel_call(q_heads: int, s_prior: int, lnc: int = 2) -> int:
-    """Most one-token rows one DCP decode kernel call takes without batch tiling.
+def verify_attn_mode() -> str:
+    """How the DCP global layers run a speculative verify block: ``rows`` (default) or ``block``.
+
+    ``rows``: B x S one-token rows, every row reads the whole local KV of its request.
+    ``block``: B requests of S query tokens, one KV read and one merge per request (K01). Read at trace time;
+    set ``VLLM_NEURON_ERGO_VERIFY_ATTN=block`` to switch it on once it has run on a device.
+    """
+    mode = os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "rows")
+    if mode not in ("rows", "block"):
+        raise ValueError(f"VLLM_NEURON_ERGO_VERIFY_ATTN must be 'rows' or 'block', got {mode!r}")
+    return mode
+
+
+# nkilib's attention_block_tkg takes at most 8 new tokens per request (its docstring: S_tkg <= 8).
+_BLOCK_VERIFY_MAX_S = 8
+# With fewer than 4 DCP ranks attention_decode resolves the CP output collective to REDUCE_SCATTER, and nkilib 2.34's
+# reduce-scatter combine is wrong for more than one query token per request (CPU simulator, test_nki_sim_verify_block.py); the all-to-all
+# combine, used from 4 ranks, is right. Ergo serves DCP 8. Below 4 ranks the block stays rows.
+_BLOCK_VERIFY_MIN_DCP = 4
+
+
+def dcp_rows_per_kernel_call(q_heads: int, s_prior: int, lnc: int = 2, s_active: int = 1) -> int:
+    """Most requests one DCP decode kernel call takes without batch tiling (``s_active`` query tokens each).
 
     ``q_heads`` = query heads per rank x DCP size (the kernel's q_head after the all-to-all), ``s_prior`` = local
-    KV slots of the call (block table columns x block size). At LNC 2 every call of 128 / q_heads rows or more is
-    batch-sharded, so each core holds half the rows.
+    KV slots of the call (block table columns x block size). At LNC 2 every call of 128 / (q_heads x s_active)
+    requests or more is batch-sharded, so each core holds half of them. ``s_active`` 1 is the row layout.
 
     Example (Ergo at TP 64, DCP 8: 8 query heads, a 65,536-slot bucket):
         >>> dcp_rows_per_kernel_call(8, 65536), dcp_rows_per_kernel_call(8, 262144), dcp_rows_per_kernel_call(8, 4096)
         (64, 64, 128)
+        >>> dcp_rows_per_kernel_call(8, 65536, s_active=8)  # 8 requests of 8 tokens: the same 64 query tokens
+        8
     """
     tile = min(s_prior, _KERNEL_FA_TILE)  # flash attention tiles prior slots by 8K above 8K
-    per_core = max(1, _KERNEL_SBUF_BATCH_BUDGET // (8 * q_heads * tile))
-    group = max(1, _KERNEL_PMAX // q_heads)  # the QK-swap path tiles whole groups of p_max // q_heads rows
+    per_core = max(1, _KERNEL_SBUF_BATCH_BUDGET // (8 * q_heads * s_active * tile))
+    group = max(1, _KERNEL_PMAX // (q_heads * s_active))  # the QK-swap path tiles whole groups of requests
     if per_core >= group:
         per_core = per_core // group * group
     return lnc * per_core
 
 
-def _kernel_call_fits_one_tile(rows: int, q_heads: int, s_prior: int) -> bool:
+def _kernel_call_fits_one_tile(rows: int, q_heads: int, s_prior: int, s_active: int = 1) -> bool:
     """nkilib 2.34's rule at LNC 2: the call is not batch-tiled (is_batch_sharded, uses_batch_tiling with QK swap)."""
-    sharded = rows % 2 == 0 and (rows * q_heads >= _KERNEL_PMAX or s_prior <= 2 * _KERNEL_PMAX)
+    qs = q_heads * s_active
+    sharded = rows % 2 == 0 and (rows * qs >= _KERNEL_PMAX or s_prior <= 2 * _KERNEL_PMAX)
     per_core = rows // 2 if sharded else rows
     s_core = s_prior if sharded else s_prior // 2
     tile = min(s_core, _KERNEL_FA_TILE)
-    if per_core > max(1, _KERNEL_SBUF_BATCH_BUDGET // (8 * q_heads * max(tile, 1))):
+    if per_core > max(1, _KERNEL_SBUF_BATCH_BUDGET // (8 * qs * max(tile, 1))):
         return False
-    group = max(1, _KERNEL_PMAX // q_heads)  # QK swap rounds the batch tile down to whole groups
+    group = max(1, _KERNEL_PMAX // qs)  # QK swap rounds the batch tile down to whole groups
     return per_core <= group or per_core % group == 0
 
 
-def dcp_row_chunks(rows: int, q_heads: int, s_prior: int) -> list[int]:
-    """Row counts of the DCP decode kernel calls for `rows` one-token rows: one call when it fits one batch tile.
+def dcp_row_chunks(rows: int, q_heads: int, s_prior: int, s_active: int = 1) -> list[int]:
+    """Request counts of the DCP decode kernel calls for `rows` requests of ``s_active`` tokens each: one call when
+    it fits one batch tile. With ``s_active`` 1 these are one-token rows.
 
     Example (Ergo: 8 query heads, 65,536 local slots; verify steps of num_seqs x (K + 1) rows):
         >>> [dcp_row_chunks(n, 8, 65536) for n in (32, 64, 256, 36, 144)]
         [[32], [64], [64, 64, 64, 64], [32, 4], [64, 64, 16]]
+        >>> dcp_row_chunks(32, 8, 65536, s_active=8)  # the same 256 query tokens, as 32 requests of 8
+        [8, 8, 8, 8]
     """
-    group = max(1, _KERNEL_PMAX // q_heads)
-    sizes = [dcp_rows_per_kernel_call(q_heads, s_prior), 4 * group, 2 * group, group]
-    sizes = sorted({n for n in sizes if _kernel_call_fits_one_tile(n, q_heads, s_prior)}, reverse=True)
+    qs = q_heads * s_active
+    group = max(1, _KERNEL_PMAX // qs)
+    sizes = [dcp_rows_per_kernel_call(q_heads, s_prior, s_active=s_active), 4 * group, 2 * group, group]
+    sizes = sorted(
+        {n for n in sizes if _kernel_call_fits_one_tile(n, q_heads, s_prior, s_active)}, reverse=True
+    )
     chunks, left = [], rows
     while left:
-        if _kernel_call_fits_one_tile(left, q_heads, s_prior):
+        if _kernel_call_fits_one_tile(left, q_heads, s_prior, s_active):
             chunks.append(left)
             break
         n = next(n for n in sizes if n <= left)  # `group` rows always fit, and fewer rows fit too
@@ -480,6 +510,43 @@ class ErgoAttention(nn.Module):
         attn_metadata[_DCP_MASK_KEY] = mask
         return mask
 
+    def _dcp_verify_masks(self, positions, attn_metadata, chunks, B, S, block_size, s_prior):
+        """Masks of a verify block of S tokens per request, one per kernel call (``chunks`` requests each).
+
+        Same ownership rule as ``_dcp_decode_mask``, per query token instead of per row: query j of request b sits at
+        position n + j, reads this rank's slots below ``local_filled[b, j]`` and gates its own active token by
+        ``owner[b, j]``. The block layout of the s_prior axis depends on the call's batch, so each call gets its own
+        mask. Shared by all global layers of a step.
+        """
+        key = f"{_DCP_MASK_KEY}_block_{S}_" + "_".join(map(str, chunks))
+        cached = attn_metadata.get(key)
+        if cached is not None:
+            return cached
+        W = self.dcp_size
+        R = self.dcp_group.rank_in_group_tensor.to(torch.float32)
+        pos = positions.view(B, S).to(torch.float32)
+        vblock = block_size * W
+        full = torch.div(pos, vblock, rounding_mode="trunc")
+        rem = pos - full * vblock
+        local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
+        owner = (torch.div(rem, block_size, rounding_mode="trunc") % W == R).float()
+        masks, i = [], 0
+        for n in chunks:
+            masks.append(
+                NF.gen_dcp_verify_mask(
+                    local_filled[i : i + n],
+                    owner[i : i + n],
+                    bs=n,
+                    q_head=self.num_heads_per_rank * W,
+                    s_active=S,
+                    s_prior=s_prior,
+                    block_len=block_size,
+                )
+            )
+            i += n
+        attn_metadata[key] = masks
+        return masks
+
     def _write_block_kv(self, hidden_states, slot_mapping, block_size):
         """K/V of every token of a verify block, written before any row reads.
 
@@ -513,9 +580,21 @@ class ErgoAttention(nn.Module):
         # request) therefore runs as B * S rows of one token, each with its own
         # position and its request's block table. All rows' K/V go to the cache
         # first, so row j reads rows 0..j-1 of its block as prior tokens.
-        rows = self.dcp_size > 1 and S > 1
-        if rows:
+        #
+        # K01: with VLLM_NEURON_ERGO_VERIFY_ATTN=block the block stays B requests of S tokens (S <= 8): one call
+        # reads each request's KV once and merges once, instead of S times. The block's K/V are still written
+        # first, so a later token reads the earlier ones from the cache exactly as a row does.
+        verify = self.dcp_size > 1 and S > 1
+        block = (
+            verify
+            and verify_attn_mode() == "block"
+            and S <= _BLOCK_VERIFY_MAX_S
+            and self.dcp_size >= _BLOCK_VERIFY_MIN_DCP
+        )
+        rows = verify and not block
+        if verify:
             self._write_block_kv(hidden_states, slot_mapping, block_size)
+        if rows:
             block_table = block_table.repeat_interleave(S, dim=0)
             B, S = B * S, 1
 
@@ -536,11 +615,21 @@ class ErgoAttention(nn.Module):
         pos_k = pos_ids.view(B, S).to(torch.float32)
         swa_k = start_pos.view(B, S).to(torch.float32) if start_pos is not None else None
         mask = sink = None
+        s_prior = block_table.shape[1] * block_size
+        # Verify rows can outgrow one kernel batch tile (see dcp_row_chunks): run them in row chunks.
+        # Every row only reads the cache here (update_cache=False, the block's K/V are already written), so the
+        # chunks are independent and their outputs ([rows, hidden] each) concatenate in row order. A block of
+        # S tokens per request is chunked by requests with the same rule (s_active = S).
+        chunks = [B]
+        if rows or block:
+            chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
+        masks = None
         if self.dcp_size > 1:
-            assert S == 1, "DCP decode takes one token per row"
-            mask = self._dcp_decode_mask(
-                positions, attn_metadata, B, S, block_size, block_table.shape[1] * block_size
-            )
+            assert S == 1 or block, "DCP decode takes one token per row"
+            if block:
+                masks = self._dcp_verify_masks(positions, attn_metadata, chunks, B, S, block_size, s_prior)
+            else:
+                mask = self._dcp_decode_mask(positions, attn_metadata, B, S, block_size, s_prior)
             pos_k = None  # the full mask replaces on-chip mask generation
             # A rank can hold no keys yet (fewer than block * (dcp - 1) tokens):
             # its softmax max is -inf and the merge turns that into NaN. A sink
@@ -556,25 +645,19 @@ class ErgoAttention(nn.Module):
         v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 else self.v_cache
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
-        # Verify rows can outgrow one kernel batch tile (see dcp_row_chunks): run them in row chunks.
-        # Every row only reads the cache here (update_cache=False, the block's K/V are already written), so the
-        # chunks are independent and their outputs ([rows, hidden] each) concatenate in row order.
-        chunks = [B]
-        if rows:
-            chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, block_table.shape[1] * block_size)
         x3 = hidden_states.to(self.dtype).view(B, S, hidden)
         table = block_table.to(torch.int32)
         if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was
             out, K_new, V_new = self._attention_decode_call(
-                x3, cos_k, sin_k, table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv
+                x3, cos_k, sin_k, table, masks[0] if masks else mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv
             )
         else:
             outs, i = [], 0
-            for n in chunks:
+            for c, n in enumerate(chunks):
                 j = i + n
                 part, _, _ = self._attention_decode_call(
                     x3[i:j], cos_k[:, i:j], sin_k[:, i:j], table[i:j],
-                    None if mask is None else mask[:, i:j],
+                    masks[c] if masks else (None if mask is None else mask[:, i:j]),
                     None if pos_k is None else pos_k[i:j],
                     None if swa_k is None else swa_k[i:j],
                     sink, k_cache, v_cache, fp8_kv,
@@ -582,7 +665,7 @@ class ErgoAttention(nn.Module):
                 outs.append(part)
                 i = j
             out = torch.cat(outs, dim=0)
-        if not rows:  # rows already wrote their K/V before the read
+        if not verify:  # a verify block already wrote its K/V before the read
             # New tokens: K_new [D, B, S], V_new [B, 1, S, D] -> rows in (b, s) order.
             k_rows = K_new.permute(1, 2, 0).reshape(B * S, self.head_dim)
             v_rows = V_new.reshape(B * S, self.head_dim)
