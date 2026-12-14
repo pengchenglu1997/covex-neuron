@@ -50,6 +50,7 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import ErgoConfig
+from . import reduce as _reduce
 from .moe import ErgoMoE, relu2
 
 logger = logging.getLogger(__name__)
@@ -721,7 +722,7 @@ class ErgoAttention(nn.Module):
 
         out = NF.o_proj(out.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         if self.world_size > 1:
-            out = self.tp_group.reduce_scatter(out, dim=0)
+            out = _reduce.reduce_scatter(self.tp_group, out, is_decode=False, dim=0)
         return out
 
     def _dcp_decode_mask(self, positions, attn_metadata, B, S, block_size, s_prior):
@@ -860,7 +861,7 @@ class ErgoAttention(nn.Module):
             k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, one_row_per_slot=(S == 1)
         )
         if self.world_size > 1:
-            self.tp_group.all_reduce(out)
+            out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
         return out
 
 
@@ -924,18 +925,18 @@ class ErgoDecoderLayer(nn.Module):
             out = self.mlp(x)
             if self.world_size > 1:
                 if sp:
-                    out = self.tp_group.reduce_scatter(out, dim=0)
+                    out = _reduce.reduce_scatter(self.tp_group, out, is_decode, dim=0)
                 else:
-                    self.tp_group.all_reduce(out)
+                    out = _reduce.all_reduce(self.tp_group, out, is_decode)
             return out.float()
         # MoE: routed partial (EP) and shared partial (TP) reduced in one collective
         routed, shared = self.mlp(x, token_mask)
         both = torch.cat([routed.to(self.dtype), shared.to(self.dtype)], dim=-1)
         if self.world_size > 1:
             if sp:
-                both = self.tp_group.reduce_scatter(both, dim=0)
+                both = _reduce.reduce_scatter(self.tp_group, both, is_decode, dim=0)
             else:
-                self.tp_group.all_reduce(both)
+                both = _reduce.all_reduce(self.tp_group, both, is_decode)
         routed, shared = both.float().chunk(2, dim=-1)
         return routed + self.mlp.shared_norm(shared)
 
@@ -975,6 +976,8 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = ErgoRotaryEmbedding(config)
+        # One line per start, for the run log (the gate's evidence of FP32 reductions).
+        logger.info(_reduce.describe(self.world_size, config.num_hidden_layers, config.num_dense_blocks))
 
     def forward(self, input_ids, positions, attn_metadata, rank, is_decode):
         sp = not is_decode and self.world_size > 1

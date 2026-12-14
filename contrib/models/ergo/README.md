@@ -94,6 +94,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 |---|---|---|
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint; later starts skip the MXFP4 conversion |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
+| `VLLM_NEURON_ERGO_FP32_REDUCE` | `all` | Accumulation dtype of the cross-chip TP/EP reductions (attention o_proj, dense layer, MoE routed + shared). `all`: FP32 in prefill reduce-scatters and decode all-reduces (the BF16 partial is cast up before the collective, the sum is cast back); `prefill`: FP32 in prefill only; `off`: BF16 collectives as before. FP32 sends twice the bytes ([src/reduce.py](src/reduce.py)) |
 
 ### FP8 KV cache
 
