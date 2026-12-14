@@ -179,6 +179,11 @@ CPU tests (no Neuron devices, no weights), from the repository root:
 VLLM_NEURON_CPU_MODE=1 pytest contrib/models/ergo/test/unit -v
 ```
 
+`test_nki_sim_kernels.py` runs the real sliding-window and KV-parallel prefill kernels in the NKI CPU simulator against an
+exact numpy reference (needs the `nki` package; skipped without it). Its served-size cases (DCP group of 8, several chunks)
+take minutes and are marked `slow`; they are skipped unless `ERGO_RUN_SLOW=1` is set or `-m slow` is given. Two strict
+`xfail` tests pin known kernel findings; their reasons are in the test file.
+
 The integration test serves the real checkpoint with the configuration above on a `trn2.48xlarge` and checks answers, a passkey
 and greedy determinism:
 
