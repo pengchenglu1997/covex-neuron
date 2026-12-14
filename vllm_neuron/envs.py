@@ -124,8 +124,9 @@ if TYPE_CHECKING:
     VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB: float = 16.0
     # Attention window of the DSpark drafter, in tokens (capped by the
     # checkpoint's sliding_window). Its KV ring holds window + block_size rows
-    # per tracked request.
-    VLLM_NEURON_DSPARK_WINDOW: int = 4096
+    # per tracked request. Unset (None) serves the window the checkpoint ships
+    # (32768 for Amazon-FMR/Ergo-dspark); set 4096 for the earlier reduced window.
+    VLLM_NEURON_DSPARK_WINDOW: int | None = None
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -354,8 +355,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
     ),
-    "VLLM_NEURON_DSPARK_WINDOW": lambda: int(
-        os.getenv("VLLM_NEURON_DSPARK_WINDOW", "4096")
+    "VLLM_NEURON_DSPARK_WINDOW": lambda: (
+        int(os.environ["VLLM_NEURON_DSPARK_WINDOW"])
+        if os.getenv("VLLM_NEURON_DSPARK_WINDOW", "") != ""
+        else None
     ),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")

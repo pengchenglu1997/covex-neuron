@@ -12,13 +12,17 @@ proposal and returned when the request finishes.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
 import torch
 
 from vllm_neuron import envs
-from vllm_neuron.model.qwen3.dspark_model import dspark_ring_window
+from vllm_neuron.model.qwen3.dspark_model import (
+    dspark_ring_window,
+    dspark_window_record,
+)
 from vllm_neuron.vllm.spec_decode.dflash import (
     DFlashProposer,
     dflash_checkpoint_block_size,
@@ -151,6 +155,22 @@ class DSparkProposer(DFlashProposer):
             self.window,
             fused.nbytes if fused is not None else 0,
         )
+        record = dspark_window_record(
+            hf,
+            envs.VLLM_NEURON_DSPARK_WINDOW,
+            self.window,
+            self.num_slots,
+            backbone,
+        )
+        # The line the promotion gate's "effective draft window, draft KV dtype" evidence is taken from.
+        logger.info("DSPARK_WINDOW_RECORD %s", json.dumps(record, sort_keys=True))
+        if not record["meets_shipped_window"]:
+            logger.warning(
+                "DSpark: draft window %d is below the checkpoint's shipped window %s; "
+                "this run does not meet the 32,768-window line of the promotion gate",
+                self.window,
+                record["shipped_window"],
+            )
         return compiled
 
     def validate_same_kv_cache_group(self, kv_cache_config) -> None:

@@ -87,6 +87,37 @@ class DSparkConfig(DFlashConfig):
         return super().from_configs(config_dict, neuron_config)
 
 
+def dspark_window_record(
+    draft_hf_config, requested: int | None, window: int, slots: int, backbone
+) -> dict:
+    """Facts of the served draft window, for the log line the promotion gate reads.
+
+    Args:
+        draft_hf_config: Draft model Hugging Face configuration.
+        requested: ``VLLM_NEURON_DSPARK_WINDOW`` (None when unset).
+        window: The effective window, from ``dspark_ring_window``.
+        slots: Ring slots (``max_num_seqs``).
+        backbone: The drafter backbone with its ring allocated.
+
+    Returns:
+        A JSON-able dict: effective and shipped window, where the value came from,
+        ring geometry, draft KV dtype (read off the allocated ring) and ring bytes.
+    """
+    shipped = getattr(draft_hf_config, "sliding_window", None)
+    kv = backbone.k_ring[0] if backbone.k_ring else None
+    return {
+        "effective_window": window,
+        "shipped_window": shipped,
+        "window_source": "env" if requested is not None else "checkpoint",
+        "meets_shipped_window": shipped is not None and window == shipped,
+        "ring_len": backbone.ring_len,
+        "ring_slots": slots,
+        "draft_kv_dtype": str(kv.dtype).removeprefix("torch.") if kv is not None else None,
+        "draft_weight_dtype": str(backbone.config.torch_dtype).removeprefix("torch."),
+        "ring_bytes_per_core": backbone.ring_bytes(),
+    }
+
+
 def dspark_ring_window(draft_hf_config, requested: int | None) -> int:
     """Return the draft attention window: ``requested``, capped by the trained window.
 
@@ -108,7 +139,7 @@ def dspark_ring_window(draft_hf_config, requested: int | None) -> int:
     if requested is not None and requested <= 0:
         raise ValueError(
             f"VLLM_NEURON_DSPARK_WINDOW must be a positive number of tokens, got {requested} "
-            f"(unset means 4096; the checkpoint was trained with {trained})"
+            f"(leave it unset to serve the checkpoint's window, {trained})"
         )
     window = requested if requested is not None else trained
     if window is None:

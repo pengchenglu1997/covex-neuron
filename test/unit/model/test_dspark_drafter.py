@@ -11,6 +11,8 @@ ring that it fills step by step. Small random weights, one TP rank, FP32.
 """
 
 import contextlib
+import inspect
+import json
 import types
 
 import numpy as np
@@ -967,3 +969,68 @@ def test_ring_window_of_zero_or_less_is_refused(bad):
         ValueError, match="VLLM_NEURON_DSPARK_WINDOW must be a positive"
     ):
         dspark_ring_window(types.SimpleNamespace(sliding_window=32768), bad)
+
+
+# -- the served draft window (promotion gate: 32,768, draft KV dtype recorded) ----------
+
+
+def test_window_env_unset_is_the_shipped_window_and_4096_is_the_switch(monkeypatch):
+    from vllm_neuron import envs
+
+    cfg = types.SimpleNamespace(sliding_window=32768)
+    monkeypatch.delenv("VLLM_NEURON_DSPARK_WINDOW", raising=False)
+    assert envs.VLLM_NEURON_DSPARK_WINDOW is None
+    assert dspark_ring_window(cfg, envs.VLLM_NEURON_DSPARK_WINDOW) == 32768
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_WINDOW", "")
+    assert envs.VLLM_NEURON_DSPARK_WINDOW is None
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_WINDOW", "4096")
+    assert envs.VLLM_NEURON_DSPARK_WINDOW == 4096
+    assert dspark_ring_window(cfg, envs.VLLM_NEURON_DSPARK_WINDOW) == 4096
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_WINDOW", "0")
+    with pytest.raises(ValueError, match="must be a positive"):
+        dspark_ring_window(cfg, envs.VLLM_NEURON_DSPARK_WINDOW)
+
+
+def _meta_backbone(window, slots):
+    with torch.device("meta"):
+        m = DSparkQwen3ForCausalLM.from_configs(
+            dict(ERGO_DSPARK_CONFIG, dspark_window=window, dspark_ring_slots=slots),
+            start_layer_idx=64,
+        )
+    m.model.allocate_ring(torch.device("meta"))
+    return m.model
+
+
+@pytest.mark.parametrize("requested,window,meets", [(None, 32768, True), (4096, 4096, False)])
+def test_window_record_names_window_dtype_and_ring(requested, window, meets):
+    from vllm_neuron.model.qwen3.dspark_model import dspark_window_record
+
+    hf = types.SimpleNamespace(**ERGO_DSPARK_CONFIG)
+    b = _meta_backbone(dspark_ring_window(hf, requested), 32)
+    rec = dspark_window_record(hf, requested, b.window, 32, b)
+    assert rec["effective_window"] == window
+    assert rec["shipped_window"] == 32768
+    assert rec["meets_shipped_window"] is meets
+    assert rec["window_source"] == ("env" if requested else "checkpoint")
+    assert rec["ring_len"] == window + 8 and rec["ring_slots"] == 32
+    assert rec["draft_kv_dtype"] == "bfloat16" == rec["draft_weight_dtype"]
+    assert rec["ring_bytes_per_core"] == b.ring_bytes() > 0
+    json.dumps(rec)  # the proposer logs it as JSON
+
+
+def test_window_record_reads_the_dtype_off_the_ring_not_the_config():
+    """A ring that is not BF16 must show in the record (the gate line is BF16 draft KV)."""
+    from vllm_neuron.model.qwen3.dspark_model import dspark_window_record
+
+    hf = types.SimpleNamespace(**ERGO_DSPARK_CONFIG)
+    b = _meta_backbone(32768, 2)
+    b.k_ring_0 = torch.zeros(1, dtype=torch.float32, device="meta")
+    assert dspark_window_record(hf, None, 32768, 2, b)["draft_kv_dtype"] == "float32"
+
+
+def test_proposer_logs_the_window_record_and_warns_below_the_shipped_window():
+    from vllm_neuron.vllm.spec_decode import dspark as mod
+
+    src = inspect.getsource(mod.DSparkProposer.compile_and_load_draft_model)
+    assert 'logger.info("DSPARK_WINDOW_RECORD %s"' in src
+    assert 'record["meets_shipped_window"]' in src and "logger.warning" in src

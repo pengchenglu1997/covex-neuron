@@ -125,8 +125,8 @@ and async correction. The drafter differs in three ways:
   The platform lowers `K` until `max_num_seqs × (K + 1) ≤ 256`.
 - **Markov head.** Draft `i` is the argmax of `lm_head(h_i) + markov_w2(markov_w1[previous token])`, taken in order from the
   anchor.
-- **Draft KV in a per-request ring.** The drafter attends over a sliding window (`VLLM_NEURON_DSPARK_WINDOW`, capped by the
-  checkpoint's `sliding_window`), so it keeps its KV in its own buffers of `window + block_size` positions per request slot,
+- **Draft KV in a per-request ring.** The drafter attends over a sliding window (`VLLM_NEURON_DSPARK_WINDOW`, unset = the
+  checkpoint's `sliding_window`, 32768; a set value is capped by it), so it keeps its KV in its own buffers of `window + block_size` positions per request slot,
   not in vLLM's paged KV cache (`get_kv_spec()` returns no layers). The ring and the fused context K/V weight are
   non-persistent buffers of the drafter, so the worker subtracts them from the KV budget. `DSparkProposer` assigns one
   slot per running request, clears it for a new owner and frees it when the request finishes or is preempted; padding
