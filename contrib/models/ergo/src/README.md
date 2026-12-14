@@ -12,7 +12,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `model.py` | Attention, dense MLP, decoder layers, KV-cache spec and binding, weight loading and the optional converted-weight cache |
 | `moe.py` | Router, expert-parallel routed experts, shared expert; picks the kernel or the torch reference path |
 | `mxfp4.py` | Exact MXFP4 → FP8 + per-row scale conversion |
-| `kernels/moe_cte.py` | NKI block-sparse prefill MoE (nkilib's blockwise kernel with two Ergo hooks: ungated ReLU², per-expert RMSNorm) |
+| `kernels/moe_cte.py` | NKI block-sparse prefill MoE (nkilib's blockwise kernel with two Ergo hooks: ungated ReLU², per-expert RMSNorm; FP32 partial sums, cast to bf16 once) |
 | `kernels/moe_tkg.py` | NKI decode MoE: one loop over the busy experts, FP8 weights read directly |
 
 ## Feature status

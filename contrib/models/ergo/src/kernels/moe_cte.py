@@ -12,8 +12,10 @@ Ergo's experts:
 
 A block holds up to ``block_size`` tokens routed to one local expert. Its
 tokens are gathered, run through up -> ReLU^2 -> down with the FP8 weights
-upcast in SBUF (bf16 matmuls, activations stay bf16), normalized, scaled by
-their routing weight and added into their output rows. Only real blocks run:
+upcast in SBUF (bf16 matmuls, activations stay bf16; the two cores' partial
+sums and the sum over experts are kept in FP32 and cast to bf16 once at the
+end), normalized, scaled by their routing weight and added into their output
+rows. Only real blocks run:
 the loop count is read on device, so the work follows the routing instead of
 ``T x E_local`` as a dense masked MoE does.
 
@@ -41,6 +43,9 @@ from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
 
 # Set while an Ergo kernel is traced: {"norm": HBM [E, H] fp32, "eps": float}.
 _ctx: dict = {}
+# Dtype of the cross-expert sum and of the exchanged partial sums: FP32, per POLICY.md. The tests
+# set bfloat16 to rebuild the earlier behaviour for an error comparison.
+_ACC_DTYPE = nl.float32
 _orig_load_up = _K.load_gate_up_proj_weights_shard_intermediate
 _orig_down = _K.compute_down_proj_shard_on_intermediate
 
@@ -190,18 +195,21 @@ def ergo_moe_cte_kernel(
         quant_activation_mode=ActivationQuantMode.NONE,
         quant_is_per_tensor=False,
         is_block_quant=False,
-        accumulation_dtype=hidden_states.dtype,
+        accumulation_dtype=_ACC_DTYPE,
     )
     _K.check_blockwise_mm_shard_I_kernel_compatibility(dims, cfg)
-    output = nl.ndarray(hidden_states.shape, dtype=hidden_states.dtype, buffer=nl.shared_hbm)
-    outs = _K.OutputTensors(gate_up_activations_T=None, down_activations=None, output=output)
-    _K.output_initialization(output)
+    # The cross-expert sum lives in an FP32 HBM buffer; the two cores' partial
+    # sums are exchanged and added in FP32 and the per-block rows stay FP32 in
+    # SBUF. The sum is cast to the hidden dtype once, after the last block.
+    acc = nl.ndarray(hidden_states.shape, dtype=_ACC_DTYPE, buffer=nl.shared_hbm)
+    outs = _K.OutputTensors(gate_up_activations_T=None, down_activations=None, output=acc)
+    _K.output_initialization(acc)
 
     _ctx["norm"] = expert_norm
     _ctx["eps"] = eps
     for block_idx in nl.sequential_range(num_static_block):
         _K.compute_one_block(block_idx, dims, inps, outs, cfg, shard)
-        nisa.core_barrier(output, (0, 1))
+        nisa.core_barrier(acc, (0, 1))
 
     # Dynamic loop over the remaining real blocks; the count is read on device.
     cfg.use_dynamic_while = True
@@ -216,10 +224,18 @@ def ergo_moe_cte_kernel(
 
     def _body(i):
         _K.compute_one_block(block_idx, dims, inps, outs, cfg, shard)
-        nisa.core_barrier(output, (0, 1))
+        nisa.core_barrier(acc, (0, 1))
         nisa.tensor_scalar(dst=block_idx, data=block_idx, op0=nl.add, operand0=1)
         nisa.core_barrier(block_idx, (0, 1))
 
     nl.fori_loop(num_static_block, cond_reg, _body)
     _ctx.clear()
+    if _ACC_DTYPE == hidden_states.dtype:
+        return acc
+    # Both cores passed the last barrier, so every row is final. Each core casts its half of the rows.
+    output = nl.ndarray(hidden_states.shape, dtype=hidden_states.dtype, buffer=nl.shared_hbm)
+    per_core = div_ceil(T, dims.NUM_SHARDS)
+    lo = shard * per_core
+    n = min(per_core, T - lo)
+    nisa.dma_copy(dst=output[lo : lo + n, 0:H], src=acc[lo : lo + n, 0:H])
     return output
