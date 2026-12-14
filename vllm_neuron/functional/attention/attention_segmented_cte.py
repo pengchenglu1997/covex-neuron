@@ -897,6 +897,22 @@ def segmented_attention_cp(
     )
 
 
+def _cp_kernel_block_tables(block_tables: Tensor, heads_per_nc: int) -> Tensor:
+    """Block table in the layout the KV-parallel segmented kernel reads.
+
+    The kernel splits the all-gathered heads (Nh_local * group_size) across the
+    LNC cores and passes each core's heads to the inner segmented kernel as batch
+    rows (num_q_heads is not passed, so it is 1): head h reads block-table row h.
+    A single-sequence table has one row, so every head after the first would read
+    past it (wrong values, NaN once prior > 0 in the CPU simulator). Give each
+    head its own copy of the row. With one head per core this is the identity.
+    """
+    block_tables = block_tables.to(torch.int32)
+    if heads_per_nc > 1 and block_tables.shape[0] == 1:
+        block_tables = block_tables.repeat(heads_per_nc, 1)
+    return block_tables
+
+
 def _nki_segmented_attention_cp_impl(
     q: Tensor,
     k_cache: Tensor,
@@ -944,7 +960,9 @@ def _nki_segmented_attention_cp_impl(
 
     # Pass the full block_tables — the kernel iterates all blocks and uses
     # kvp_q_offset for causal masking to exclude unfilled positions.
-    block_tables_local = block_tables.to(torch.int32)
+    block_tables_local = _cp_kernel_block_tables(
+        block_tables, Nh_local * cp_world_size // lnc_degree
+    )
 
     # kvp_q_offset: runtime tensor for actual global Q position (causal mask).
     if prior_tokens is not None:
