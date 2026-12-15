@@ -443,6 +443,10 @@ For the configuration, sizing, copy modes and troubleshooting, see
 - Hosts that can give the tier more memory than the HBM KV cache. A smaller
   tier adds few hits.
 
+With decode-context parallelism (DCP), CPU KV offloading runs in `sync` mode only,
+with no pipeline parallelism, prefill context parallelism or vLLM data
+parallelism. See [CPU KV offloading with DCP](../design/vllm/cpu-kv-offloading-dcp.md).
+
 ## Tensor, data, and expert parallelism
 
 vLLM Neuron exposes three parallelism dimensions:

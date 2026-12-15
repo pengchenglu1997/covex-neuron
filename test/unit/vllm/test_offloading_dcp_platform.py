@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Platform checks for CPU KV offloading with DCP: what is accepted, what is refused, how the copy mode resolves.
+
+    pytest test/unit/vllm/test_offloading_dcp_platform.py
+"""
+
+from types import SimpleNamespace
+
+import pytest
+from vllm.config import KVTransferConfig
+
+from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
+    resolve_xfer_mode,
+)
+from vllm_neuron.vllm.platform import NeuronPlatform
+
+
+def make_config(
+    connector="NeuronOffloadingConnector",
+    extra=None,
+    *,
+    dcp=8,
+    pp=1,
+    pcp=1,
+    dp=1,
+    speculative=None,
+):
+    """The fields ``_validate_dcp_config`` reads, as on Ergo (one KV head per rank, DCP 8)."""
+    kv_transfer_config = (
+        None
+        if connector is None
+        else KVTransferConfig(
+            kv_connector=connector,
+            kv_role="kv_both",
+            kv_connector_extra_config=dict(extra or {}),
+        )
+    )
+    return SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        speculative_config=speculative,
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=dcp,
+            tensor_parallel_size=8,
+            cp_kv_cache_interleave_size=1,
+            pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp,
+            data_parallel_size=dp,
+        ),
+        model_config=SimpleNamespace(
+            get_total_num_kv_heads=lambda: 1,
+            hf_config=SimpleNamespace(num_attention_heads=64),
+        ),
+        cache_config=SimpleNamespace(block_size=32),
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+    )
+
+
+def validate(config):
+    NeuronPlatform._validate_dcp_config(config)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"xfer_mode": "sync"},
+        {"xfer_mode": "auto", "cpu_bytes_to_use": 1 << 30},
+        {"blocks_per_chunk": 1},
+        {"offload_prompt_only": False, "verify": True},
+    ],
+)
+def test_the_offloading_connector_is_accepted_with_dcp(extra):
+    validate(make_config(extra=extra))
+
+
+def test_nixl_and_no_connector_are_unchanged():
+    validate(make_config("NeuronNixlConnector"))
+    validate(make_config(None))
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        pytest.param(
+            make_config(extra={"xfer_mode": "async"}),
+            r'supports xfer_mode "sync" only',
+            id="async",
+        ),
+        pytest.param(
+            make_config(extra={"blocks_per_chunk": 2}),
+            "one KV block per chunk",
+            id="blocks-per-chunk",
+        ),
+        pytest.param(
+            make_config(extra={"block_size": 64}),
+            "one KV block per chunk",
+            id="block-size",
+        ),
+        pytest.param(
+            make_config(extra={"canonical_layout": True}),
+            "canonical_layout",
+            id="canonical-layout",
+        ),
+        pytest.param(
+            make_config(pp=2), "pipeline parallelism .pipeline_parallel_size=2", id="pp"
+        ),
+        pytest.param(
+            make_config(pcp=2),
+            "prefill context parallelism .prefill_context_parallel_size=2",
+            id="pcp",
+        ),
+        pytest.param(
+            make_config(dp=2), "vLLM data parallelism .data_parallel_size=2", id="dp"
+        ),
+        pytest.param(
+            make_config("MultiConnector"), "MultiConnector .* does not support DCP", id="multi"
+        ),
+        pytest.param(
+            make_config("SomeOtherConnector"),
+            "NeuronNixlConnector' or 'NeuronOffloadingConnector'.*SomeOtherConnector",
+            id="other",
+        ),
+        pytest.param(
+            make_config(speculative=object()),
+            "DCP does not support speculative decoding",
+            id="speculative",
+        ),
+    ],
+)
+def test_uncovered_configurations_are_refused_with_their_own_message(config, message):
+    with pytest.raises(ValueError, match=message):
+        validate(config)
+
+
+def test_dcp_one_leaves_the_offloading_options_alone():
+    config = make_config(
+        extra={"xfer_mode": "async", "blocks_per_chunk": 2}, dcp=1, pp=2, dp=2
+    )
+    validate(config)
+
+
+def test_auto_resolves_to_sync_with_dcp_and_says_why():
+    mode, reason = resolve_xfer_mode(make_config(), {})
+    assert mode == "sync"
+    assert "decode_context_parallel_size=8" in reason
+    assert resolve_xfer_mode(make_config(), {"xfer_mode": "sync"}) == (
+        "sync",
+        "requested",
+    )
+
+
+def test_async_is_refused_with_dcp_when_resolved():
+    with pytest.raises(ValueError, match="does not support DCP"):
+        resolve_xfer_mode(make_config(), {"xfer_mode": "async"})
+
+
+def test_without_dcp_an_explicit_mode_is_kept():
+    config = make_config(dcp=1)
+    assert resolve_xfer_mode(config, {"xfer_mode": "async"}) == ("async", "requested")
+    assert resolve_xfer_mode(config, {"xfer_mode": "sync"}) == ("sync", "requested")
+
+
+def test_the_platform_writes_the_resolved_mode_into_the_extra_config():
+    config = make_config(extra={"cpu_bytes_to_use": 1 << 30})
+    NeuronPlatform._resolve_neuron_offload_xfer_mode(config)
+    assert config.kv_transfer_config.kv_connector_extra_config["xfer_mode"] == "sync"

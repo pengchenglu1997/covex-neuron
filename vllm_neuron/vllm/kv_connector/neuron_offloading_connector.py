@@ -177,7 +177,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    FullAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
@@ -206,6 +210,9 @@ except ImportError:  # keep the module importable off-device (CPU unit tests)
 # libtorch-neuronx-lite's async_tensor_transfer_* ops (nrta in the code). The name
 # says what the mode does, so another implementation can replace nrta under it.
 _XFER_MODES = ("sync", "async")
+# Lookups of one request that settle its host hit on an aligned boundary
+# (``NeuronOffloadingConnector.get_num_new_matched_tokens``).
+_MAX_HIT_LOOKUPS = 8
 _NRTA_OPS = (
     "async_tensor_transfer_offload",
     "async_tensor_transfer_prefetch",
@@ -367,6 +374,21 @@ def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
         ('sync', 'requested')
     """
     requested = _requested_xfer_mode(extra_config)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1) or 1
+    if dcp_size > 1:
+        # The async mode orders its copies behind the readback gate of one rank's
+        # graphs; its use under DCP (a copy per rank of pages that other ranks'
+        # graphs also write) is not designed yet.
+        if requested == "async":
+            raise ValueError(
+                f"xfer_mode=async does not support DCP "
+                f"(decode_context_parallel_size={dcp_size}). Set xfer_mode to auto or "
+                "sync in kv_connector_extra_config"
+            )
+        if requested == "sync":
+            return "sync", "requested"
+        return "sync", f"decode_context_parallel_size={dcp_size}, which has no async mode"
     if requested != "auto":
         return requested, "requested"
     reasons = []
@@ -2314,6 +2336,17 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("async_staging_bytes", DEFAULT_NRTA_STAGING_BYTES)
         )
 
+    @property
+    def full_attention_tokens_per_block(self) -> int | None:
+        """Tokens one block of the full-attention group spans; None without groups.
+
+        The full-attention group spans the most tokens per block (a DCP-sharded block
+        spans ``block_size * dcp``, a sliding-window one ``block_size``), and its
+        blocks are what the tier holds for a long prompt. Group 0 may be either.
+        """
+        groups = getattr(self.config, "groups", None) or ()
+        return max(group.tokens_per_block for group in groups) if groups else None
+
     def _warn_if_not_larger_than_hbm(self, kv_caches: CanonicalKVCaches) -> None:
         """Warn when the host tier cannot hold more than the HBM prefix cache.
 
@@ -2326,8 +2359,7 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
         device_blocks = kv_caches.tensors[0].tensor.shape[0]
         if self.num_chunks > device_blocks:
             return
-        groups = getattr(self.config, "groups", None) or ()
-        tokens_per_block = groups[0].tokens_per_block if groups else None
+        tokens_per_block = self.full_attention_tokens_per_block
 
         def size(blocks: int) -> str:
             if tokens_per_block is None:
@@ -2748,14 +2780,63 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
         # These stores are submitted at the start of the next step.
         self._stores_deferred = bool(metadata.store_jobs)
 
+    def _dcp_size(self) -> int:
+        parallel_config = getattr(self.vllm_config, "parallel_config", None)
+        return max(1, getattr(parallel_config, "decode_context_parallel_size", 1) or 1)
+
+    def _check_dcp_groups(self, group_ids, groups) -> None:
+        """With DCP, check that each offloaded group spans the tokens the DCP layout gives it.
+
+        A DCP-sharded group keeps ``block_size`` tokens on each of the ``dcp`` ranks,
+        so one logical block spans ``block_size * dcp`` tokens, and a group that DCP
+        does not shard (the sliding-window groups of Neuron's runner) spans
+        ``block_size``. The offloading scheduler keys, aligns and sizes its chunks by
+        that span (``tokens_per_block`` of the spec config), and each rank copies its
+        own pages by block id, which is right for both kinds of group. A sliding-window
+        group that is DCP-sharded is not covered: its window would be spread over the
+        ranks, and neither the store masks nor the lookup of this connector are
+        written for that.
+        """
+        dcp = self._dcp_size()
+        if dcp <= 1:
+            return
+        spans = {group.group_id: group.tokens_per_block for group in self.spec.config.groups}
+        for group_id, group in zip(group_ids, groups):
+            group_spec = group.kv_cache_spec
+            if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                layer_specs = list(group_spec.kv_cache_specs.values())
+            else:
+                layer_specs = [group_spec]
+            for layer_spec in layer_specs:
+                if not isinstance(layer_spec, AttentionSpec):
+                    continue  # refused with its own message in register_kv_caches
+                sharded = bool(getattr(layer_spec, "dcp_sharded", True))
+                if sharded and not isinstance(layer_spec, FullAttentionSpec):
+                    raise NotImplementedError(
+                        f"CPU KV offloading with DCP does not cover KV cache group "
+                        f"{group_id} ({type(layer_spec).__name__}) sharded over the "
+                        f"{dcp} DCP ranks: only full-attention groups are sharded. "
+                        "Build the sliding-window KV specs with dcp_sharded=False, or "
+                        "run without CPU KV offloading"
+                    )
+                expected = layer_spec.block_size * (dcp if sharded else 1)
+                if spans.get(group_id) != expected:
+                    raise ValueError(
+                        f"KV cache group {group_id}: the offloading spec chunks it by "
+                        f"{spans.get(group_id)} tokens, but with DCP={dcp} its block "
+                        f"({layer_spec.block_size} tokens per rank, "
+                        f"{'sharded' if sharded else 'not sharded'}) spans {expected}"
+                    )
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         kv_cache_config = self.kv_cache_config
         num_blocks = kv_cache_config.num_blocks
         # The scheduler side builds its transfer specs over these groups only.
+        offloaded_group_ids = get_offloading_group_ids(kv_cache_config)
         offloaded_groups = [
-            kv_cache_config.kv_cache_groups[group_id]
-            for group_id in get_offloading_group_ids(kv_cache_config)
+            kv_cache_config.kv_cache_groups[group_id] for group_id in offloaded_group_ids
         ]
+        self._check_dcp_groups(offloaded_group_ids, offloaded_groups)
 
         # layer_name -> (K region, V region), plus that layer's region page size
         layer_regions: dict[str, tuple[torch.Tensor, ...]] = {}
@@ -2865,11 +2946,13 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
 
         logger.info(
             "Neuron offloading registration: %d layers -> %d regions, "
-            "num_blocks=%d, region page=%d B",
+            "num_blocks=%d, region page=%d B, %d B per chunk, dcp=%d",
             len(layer_regions),
             len(block_tensors),
             num_blocks,
             next(iter(region_page_size.values())) if region_page_size else 0,
+            sum(tensor.page_size_bytes for tensor in block_tensors),
+            self._dcp_size(),
         )
 
         self._init_worker(
@@ -2919,6 +3002,38 @@ class NeuronOffloadingConnector(OffloadingConnector):
             self.connector_worker = NeuronOffloadingConnectorWorker(
                 self.connector_worker.spec, vllm_config, kv_cache_config
             )
+        if self.connector_scheduler is not None:
+            self._size_store_masks_by_group_sharding()
+
+    def _size_store_masks_by_group_sharding(self) -> None:
+        """Keep the DCP size out of the store masks of groups that DCP does not shard.
+
+        The upstream offloading scheduler hands ``dcp_world_size`` to the
+        ``reachable_block_mask`` of every group, and a sliding-window group scales
+        its block by it (``block_size * dcp_world_size``). That is right for a
+        DCP-sharded spec, whose logical block spans ``block_size * dcp`` tokens, and
+        wrong for a spec with ``dcp_sharded=False`` (Neuron builds its sliding-window
+        specs so): its block stays ``block_size`` tokens, as in vLLM's own HBM
+        manager (``SingleTypeKVCacheManager.__init__``). With the wrong scale the
+        window comes out as ``window / (block_size * dcp)`` blocks and the tail lands
+        at ``aligned / (block_size * dcp)``, so the wrong blocks are stored and no
+        lookup of a sliding group finds its window.
+
+        Full-attention groups do not read the field, so when no non-full-attention
+        group is DCP-sharded it is replaced by 1. A DCP-sharded one keeps upstream's
+        value (registration refuses that case: ``register_kv_caches``).
+        """
+        scheduler = self.connector_scheduler
+        config = scheduler.config
+        if config.dcp_world_size <= 1:
+            return
+        if any(
+            group.sliding_window_size_in_chunks is not None
+            and group.kv_cache_spec.dcp_sharded
+            for group in config.kv_group_configs
+        ):
+            return
+        scheduler.config = config._replace(dcp_world_size=1)
 
     # ── scheduler side: deferred lookups and failed jobs ────────────────────
 
@@ -3088,24 +3203,75 @@ class NeuronOffloadingConnector(OffloadingConnector):
             results.failed_recving.update(self.connector_worker.take_failed_recving())
         return results
 
+    @property
+    def hit_alignment(self) -> int:
+        """Tokens a prior (HBM plus host hit) must be a multiple of.
+
+        Segmented prefill needs a block-aligned prior, as for the HBM prefix cache.
+        With DCP a prefill raises unless its cached length is a multiple of the
+        ownership stride: the tokens one logical block of the DCP-sharded group spans.
+        Taken from the offloaded groups' spans, not from ``cache_config.block_size``:
+        the engine sets that to the smallest group block size on the scheduler side
+        (16 for a BF16 sliding group beside a 32-token FP8 global group), which would
+        halve the stride.
+        """
+        config = self.scheduler.config
+        if config.alignment_tokens is not None:
+            return config.alignment_tokens
+        return max(group.tokens_per_chunk for group in config.kv_group_configs)
+
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        # Same cap as the HBM prefix cache: segmented prefill needs a block-aligned prior.
-        hit, load_async = super().get_num_new_matched_tokens(
-            request, num_computed_tokens
-        )
+        """The host hit past ``num_computed_tokens``, which ends on ``hit_alignment``.
+
+        Upstream bounds a hit by ``num_tokens - 1`` when a sliding-window group is
+        offloaded and by ``num_tokens`` otherwise, and a sliding group can end its
+        hit on any stored boundary. Cutting such a hit down afterwards is wrong
+        under DCP: the cut boundary needs the sliding window that ends there, and the
+        host may not hold it (loading an absent chunk is an error, not a miss). So the
+        lookup is run again with the bound moved down to the last aligned boundary,
+        until its result ends on one. A run reads the host index and sets up the
+        request's offload state, which a repeat overwrites; it also reports a lookup
+        event and a latency sample, once per run. A request whose lookup does not settle
+        in ``_MAX_HIT_LOOKUPS`` runs computes its tokens.
+        """
+        scheduler = self.scheduler
+        align = self.hit_alignment
+        sliding = bool(scheduler._sliding_window_groups)
+        # Upstream's bound by the groups this connector does not offload.
+        group_cap = self._max_loadable_tokens(request, num_computed_tokens)
+        bound = (request.num_tokens - 1) // align * align
+        hit: int | None = 0
+        load_async = False
+        for _ in range(_MAX_HIT_LOOKUPS):
+            room = bound - num_computed_tokens
+            # Nothing past the last aligned boundary can be reused. The lookup still
+            # runs (with no room): it sets up the request's offload state.
+            max_new = room + (1 if sliding else 0) if room >= align else 0
+            if group_cap is not None:
+                max_new = min(max_new, group_cap)
+            hit, load_async = scheduler.get_num_new_matched_tokens(
+                request, num_computed_tokens, max_num_new_tokens=max_new
+            )
+            if not hit:
+                break
+            end = num_computed_tokens + hit
+            if end % align == 0 and end <= bound:
+                break
+            bound = min(bound, end) // align * align
+        else:
+            # No settled boundary: compute the tokens, and leave the request's
+            # offload state as for a miss.
+            hit, load_async = scheduler.get_num_new_matched_tokens(
+                request, num_computed_tokens, max_num_new_tokens=0
+            )
         self._note_lookup(request.request_id, hit)
         if hit is not None and request.request_id in self._failed_load_requests():
             # A retry after a failed load computes the tokens (see _failed_load_requests).
             self._failed_load_requests().discard(request.request_id)
             return 0, False
-        if not hit:
-            return hit, load_async
-        block_size = self._vllm_config.cache_config.block_size
-        limit = (request.num_tokens - 1) // block_size * block_size
-        hit = min(hit, max(0, limit - num_computed_tokens))
-        return hit, bool(hit)
+        return hit, bool(hit) and load_async
 
     def populate_host_tier(self) -> None:
         """Make the host tier resident; see ``NeuronCPUOffloadingSpec.populate_host_tier``.
