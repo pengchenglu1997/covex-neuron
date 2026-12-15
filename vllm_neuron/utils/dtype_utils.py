@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 import torch
-from vllm.config import ModelConfig
+from vllm.config import CacheConfig, ModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,64 @@ def kv_cache_dtype_str_to_dtype(
         )
 
     return _SUPPORTED_KV_CACHE_DTYPES[kv_cache_dtype]
+
+
+def kv_cache_dtype_skip_layers_apply(cache_config: CacheConfig) -> bool:
+    """Return True if --kv-cache-dtype-skip-layers changes any layer's KV dtype.
+
+    On Neuron the flag acts only with an FP8 KV cache. With any other cache
+    dtype the platform logs that it has no effect, and every layer keeps
+    ``cache_config.cache_dtype`` and ``cache_config.block_size``.
+
+    Args:
+        cache_config: The vLLM cache config.
+
+    Returns:
+        True if the skip list is non-empty and the cache dtype is FP8.
+    """
+    skip = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    return bool(skip) and str(cache_config.cache_dtype).startswith("fp8")
+
+
+def kv_cache_dtype_for_layer(
+    cache_config: CacheConfig, layer_index: int, sliding_window: int | None
+) -> str:
+    """Return one layer's KV cache dtype string under --kv-cache-dtype-skip-layers.
+
+    With an FP8 cache, the same rule as vLLM's ``Attention`` layer: a layer
+    keeps the model dtype ("auto") when the skip list holds "sliding_window"
+    and the layer has a sliding window, or when the list holds the layer's
+    index. Every other layer, and every layer of a non-FP8 cache (see
+    ``kv_cache_dtype_skip_layers_apply``), uses ``cache_config.cache_dtype``.
+    The model runner (KV cache specs) and the models (KV scales) both call
+    this, so they cannot disagree.
+
+    Args:
+        cache_config: The vLLM cache config (``cache_dtype`` and
+            ``kv_cache_dtype_skip_layers``).
+        layer_index: The decoder layer index (``extract_layer_index`` of the
+            layer name).
+        sliding_window: The layer's sliding window, or None for a full
+            attention layer.
+
+    Returns:
+        "auto" for a skipped layer, else ``cache_config.cache_dtype``.
+
+    Example:
+        >>> # --kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window
+        >>> kv_cache_dtype_for_layer(cache_config, 0, sliding_window=512)
+        'auto'
+        >>> kv_cache_dtype_for_layer(cache_config, 3, sliding_window=None)
+        'fp8_e4m3'
+    """
+    if not kv_cache_dtype_skip_layers_apply(cache_config):
+        return cache_config.cache_dtype
+    skip = cache_config.kv_cache_dtype_skip_layers
+    if ("sliding_window" in skip and sliding_window is not None) or str(
+        layer_index
+    ) in skip:
+        return "auto"
+    return cache_config.cache_dtype
 
 
 # Key suffixes that other checkpoint tools use for KV cache scales. The FP8 KV

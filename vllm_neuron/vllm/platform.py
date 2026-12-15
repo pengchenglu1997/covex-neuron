@@ -1874,6 +1874,7 @@ class NeuronPlatform(Platform):
         # NeuronOffloadingConnector name that the redirect sets.
         cls._auto_set_neuron_connector_module_path(vllm_config)
         cls._validate_dcp_config(vllm_config)
+        cls._validate_kv_cache_dtype_skip_layers(vllm_config)
         # The KV cache manager publishes a KV event only for a block that prefix
         # caching stores. Without prefix caching, a KV-aware router gets an empty
         # index and no error. A CPU offloading connector publishes its own events,
@@ -2668,6 +2669,84 @@ class NeuronPlatform(Platform):
             "another rank runs jump-forward decoding. Set max_jump_forward_tokens "
             "to 0, or run with data_parallel_size 1."
         )
+
+    @classmethod
+    def _validate_kv_cache_dtype_skip_layers(cls, vllm_config) -> None:
+        """Validate --kv-cache-dtype-skip-layers for the Neuron runner.
+
+        The runner gives a skipped layer the model dtype and a smaller block
+        size, so all layers keep one page size (see
+        ``NeuronModelRunner._skip_layers_kv_geometry``). The block size and the
+        DCP interleave stay as they are here.
+
+        - Without an FP8 KV cache the flag changes nothing: log and return,
+          whatever the entries are.
+        - With an FP8 cache, entries must be "sliding_window" or layer indices.
+        - Only Model Runner V1 applies the flag; V2 is refused.
+        - Speculative decoding is refused: drafter layers keep the cache dtype.
+        - With DCP > 1, the "uni" executor and an explicit
+          --cp-kv-cache-interleave-size are refused. The engine core sets
+          ``cache_config.block_size`` to the smallest group block size (16)
+          and then runs ``validate_block_size``, which fails when the engine's
+          DCP interleave is the worker block size (32). With "uni" the engine
+          shares the worker's config, where the interleave becomes 32; with an
+          explicit value the engine keeps it.
+
+        Raises:
+            ValueError: For any refused case above.
+        """
+        cache_config = vllm_config.cache_config
+        skip = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+        if not skip:
+            return
+        flag = f"--kv-cache-dtype-skip-layers {skip}"
+        if not str(cache_config.cache_dtype).startswith("fp8"):
+            logger.info(
+                "%s has no effect with --kv-cache-dtype %s: every layer already "
+                "uses the model dtype.",
+                flag,
+                cache_config.cache_dtype,
+            )
+            return
+        bad = [s for s in skip if s != "sliding_window" and not str(s).isdigit()]
+        if bad:
+            raise ValueError(
+                f"--kv-cache-dtype-skip-layers accepts 'sliding_window' and layer "
+                f"indices on Neuron, got {bad}."
+            )
+        if getattr(vllm_config, "use_v2_model_runner", False):
+            raise ValueError(
+                f"{flag} is implemented only on Neuron Model Runner V1. Unset "
+                "VLLM_USE_V2_MODEL_RUNNER, or drop the flag."
+            )
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError(
+                f"{flag} is not supported with speculative decoding on Neuron: "
+                "drafter layers keep the --kv-cache-dtype cache. Drop the flag or "
+                "the speculative config."
+            )
+        parallel_config = vllm_config.parallel_config
+        dcp_size = parallel_config.decode_context_parallel_size
+        if dcp_size > 1 and parallel_config.distributed_executor_backend == "uni":
+            raise ValueError(
+                f"{flag} with --decode-context-parallel-size {dcp_size} needs the "
+                "'mp' executor: with 'uni' the engine and the worker share one "
+                "config, and the engine's smaller block size fails the DCP "
+                "interleave check. Use --distributed-executor-backend mp."
+            )
+        interleave_size = getattr(
+            parallel_config,
+            "cp_kv_cache_interleave_size",
+            _UPSTREAM_DCP_INTERLEAVE_DEFAULT,
+        )
+        if dcp_size > 1 and interleave_size != _UPSTREAM_DCP_INTERLEAVE_DEFAULT:
+            raise ValueError(
+                f"{flag} with --decode-context-parallel-size {dcp_size} needs the "
+                "default DCP interleave: omit --cp-kv-cache-interleave-size "
+                f"(got {interleave_size}). The worker sets it to --block-size; an "
+                "explicit value stays in the engine's config, whose block size "
+                "becomes the smaller BF16 block, and fails the DCP interleave check."
+            )
 
     @classmethod
     def _validate_dcp_config(cls, vllm_config) -> None:

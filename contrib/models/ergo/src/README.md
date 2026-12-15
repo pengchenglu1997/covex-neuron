@@ -7,7 +7,7 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | File | What it holds |
 |---|---|
 | `__init__.py` | `register()`: the `ergo` HF config, vLLM's `ModelRegistry` entry and vLLM Neuron's model list |
-| `factory.py` | Registry entry for `ErgoForCausalLM`; refuses settings Ergo cannot run with (FP8 KV, TP/DCP splits that do not divide the heads and experts, LNC other than 2) and warns for untested ones |
+| `factory.py` | Registry entry for `ErgoForCausalLM`; refuses settings Ergo cannot run with (FP8 KV on the sliding-window layers or without `fp8_packed_kv`, TP/DCP splits that do not divide the heads and experts, LNC other than 2) and warns for untested ones |
 | `config.py` | `ErgoHFConfig` (registers `model_type: ergo`, keeps the MXFP4 `quantization_config` away from vLLM) and the model's `ErgoConfig` |
 | `model.py` | Attention, dense MLP, decoder layers, KV-cache spec and binding, weight loading and the optional converted-weight cache |
 | `moe.py` | Router, expert-parallel routed experts, shared expert; picks the kernel or the torch reference path |
@@ -25,7 +25,8 @@ How the model is laid out on one `trn2.48xlarge` (TP=64, DCP=8, LNC=2) and what 
 | `kv_cache_overcommit` | tested, with the scheduler fix in #9 |
 | On-device greedy sampling | tested |
 | Sampling at temperature > 0 | not tested |
-| FP8 KV cache | not supported yet: the factory refuses it |
+| FP8 KV cache on the global layers, BF16 on the sliding layers (`--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window`, `fp8_packed_kv`) | not tested |
+| FP8 KV cache on all layers | not supported: the factory refuses it |
 | Speculative decoding | not tested |
 | `global_attention_scale` in the config | not supported (`NotImplementedError`) |
 
