@@ -19,10 +19,12 @@ GIB = 2**30
 
 def _write_core(root, nd, core, **cats):
     d = root / f"neuron{nd}" / f"neuron_core{core}" / "stats" / "memory_usage" / "device_mem"
+    d.mkdir(parents=True, exist_ok=True)
     for cat, val in cats.items():
         (d / cat).mkdir(parents=True, exist_ok=True)
-        (d / cat / "present").write_text(f"{val}\n")
-        (d / cat / "peak").write_text(f"{val}\n")
+        (d / cat / "total").write_text(f"{val}\n")
+        (d / cat / "present").write_text("4096\n")  # the latest change, not a size
+        (d / cat / "peak").write_text(f"{val + GIB}\n")
 
 
 # ------------------------------------------------------------------ readers
@@ -39,9 +41,24 @@ def test_sysfs_pairs_physical_cores_into_one_logical_core(tmp_path):
     assert s["fullest"] == "nd0:lc0" and s["free_gib"] == 1.5
 
 
-def test_sysfs_total_entry_is_not_added_twice(tmp_path):
-    _write_core(tmp_path, 1, 0, tensors=5 * GIB, model_code=GIB, total=6 * GIB)
-    assert hh.read_sysfs(str(tmp_path), lnc=2) == {"nd1:lc0": 6 * GIB}
+def test_sysfs_reads_the_drivers_own_sum_as_seen_on_a_trn2(tmp_path):
+    """Values read on a trn2.48xlarge with a loaded server: the sum is a file next to the categories."""
+    seen = {0: dict(total=22939037696, peak=23033810944, present=8192), 1: dict(total=647630848, peak=647659520, present=28672)}
+    for core, files in seen.items():
+        _write_core(tmp_path, 1, core, tensors=5 * GIB)  # the categories must not be added on top
+        d = tmp_path / "neuron1" / f"neuron_core{core}" / "stats" / "memory_usage" / "device_mem"
+        for name, val in files.items():
+            (d / name).write_text(f"{val}\n")
+    used = hh.read_sysfs(str(tmp_path), lnc=2)
+    assert used == {"nd1:lc0": 22939037696 + 647630848}
+    assert 2.0 < hh.summarize_used(used, 24.0)["free_gib"] < 2.1
+    assert hh.read_sysfs(str(tmp_path), lnc=2, name="peak") == {"nd1:lc0": 23033810944 + 647659520}
+
+
+@pytest.mark.parametrize("gib", [0.067, 44.0])
+def test_a_reading_no_loaded_server_can_have_is_an_error(gib):
+    with pytest.raises(RuntimeError, match="implausible"):
+        hh.summarize_used({"nd0:lc0": int(gib * GIB)}, 24.0)
 
 
 def test_empty_sysfs_is_an_error(tmp_path):
@@ -66,6 +83,12 @@ MONITOR = {"neuron_runtime_data": [
 def test_neuron_monitor_report_is_summed_per_logical_core():
     used = hh.parse_neuron_monitor(MONITOR, lnc=2)
     assert used == {"lc0": 21 * GIB + 6, "lc1": 3 * GIB}
+
+
+def test_neuron_monitor_logical_core_ids_are_not_folded_again():
+    doc = dict(MONITOR, neuron_hardware_info={"logical_neuroncore_config": 2, "neuroncore_per_device_count": 4})
+    used = hh.parse_neuron_monitor(doc, lnc=2)
+    assert used == {"lc0": 20 * GIB + 1, "lc1": GIB + 5, "lc2": 3 * GIB}
 
 
 def test_monitor_json_file_uses_the_last_report(tmp_path):
@@ -198,6 +221,7 @@ def test_run_passes_with_room(tmp_path):
     assert code == 0 and report["verdict"]["pass"]
     assert [s["name"] for s in report["steps"]] == ["long", "full-batch", "mixed"]
     assert report["snapshots"][-1]["used_gib"] == 21.0
+    assert report["peak_since_driver_load"]["used_gib"] == 22.0
     assert server.peak >= 4  # the full batch and the mixed step really ran together
     assert server.prompt_lengths.count(2000) == 2
 

@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 
 GIB = 2**30
+MIN_PLAUSIBLE = 0.1  # a loaded server holds more than this share of a core's HBM
 SYSFS_ROOT = "/sys/devices/virtual/neuron_device"
 ALLOC_ERROR = re.compile(r"Failed to allocate DEVICE memory|nrt_tensor_allocate|Failed to allocate aligned")
 
@@ -45,29 +46,25 @@ ALLOC_ERROR = re.compile(r"Failed to allocate DEVICE memory|nrt_tensor_allocate|
 # --------------------------------------------------------------------------------------- memory readers
 
 
-def _leaf_values(root: str) -> dict[str, int]:
-    """``present`` counters under one core's ``device_mem`` directory, keyed by the path below it."""
-    out = {}
-    for p in glob.glob(os.path.join(root, "**", "present"), recursive=True):
-        key = os.path.relpath(os.path.dirname(p), root).replace(os.sep, "/")
-        try:
-            with open(p) as f:
-                out[key] = int(f.read().split()[0])
-        except (OSError, ValueError, IndexError):
-            continue
+def _counter(device_mem: str, name: str) -> int:
+    """Bytes of one physical core: ``total`` (allocated now) or ``peak`` (most since the driver was loaded).
+
+    ``<device_mem>/<name>`` is the sum the driver keeps; without it the categories below are added up. The
+    third file of every counter, ``present``, is only the size of the latest change (8 KiB on a core that
+    holds 21 GiB), so it must not be used for either.
+    """
+    paths = [os.path.join(device_mem, name)]
+    if not os.path.exists(paths[0]):
+        paths = glob.glob(os.path.join(device_mem, "*", name))
+    out = 0
+    for p in paths:
+        with open(p) as f:
+            out += int(f.read().split()[0])
     return out
 
 
-def _core_total(values: dict[str, int]) -> int:
-    """Total bytes of one core from its counters: a ``total`` entry if there is one, else the top-level sum."""
-    if "total" in values:
-        return values["total"]
-    tops = {k.split("/")[0] for k in values}
-    return sum(values.get(t, sum(v for k, v in values.items() if k.startswith(t + "/"))) for t in tops)
-
-
-def read_sysfs(root: str = SYSFS_ROOT, lnc: int = 2) -> dict[str, int]:
-    """Used bytes per logical core from the driver's counters: ``{"nd0:lc0": bytes, ...}``."""
+def read_sysfs(root: str = SYSFS_ROOT, lnc: int = 2, name: str = "total") -> dict[str, int]:
+    """Bytes per logical core from the driver's counters: ``{"nd0:lc0": bytes, ...}``."""
     used: dict[str, int] = {}
     pat = os.path.join(root, "neuron*", "neuron_core*", "stats", "memory_usage", "device_mem")
     for d in sorted(glob.glob(pat)):
@@ -76,15 +73,19 @@ def read_sysfs(root: str = SYSFS_ROOT, lnc: int = 2) -> dict[str, int]:
             continue
         nd, core = int(m.group(1)), int(m.group(2))
         key = f"nd{nd}:lc{core // lnc}"
-        used[key] = used.get(key, 0) + _core_total(_leaf_values(d))
+        used[key] = used.get(key, 0) + _counter(d, name)
     return used
 
 
 def parse_neuron_monitor(doc: dict, lnc: int = 2) -> dict[str, int]:
     """Used bytes per logical core from one neuron-monitor report (``neuroncore_memory_usage`` per core).
 
-    Core ids in the report are global physical core ids. Processes that share a core add up.
+    Core ids in the report are global. They are logical ids already when the report says so in
+    ``neuron_hardware_info.logical_neuroncore_config`` (64 ids on a trn2.48xlarge), else physical ids, two
+    per logical core. Processes that share a core add up.
     """
+    if (doc.get("neuron_hardware_info") or {}).get("logical_neuroncore_config") == lnc:
+        lnc = 1
     used: dict[str, int] = {}
     for rt in doc.get("neuron_runtime_data") or []:
         mem = ((rt.get("report") or {}).get("memory_used") or {}).get("neuron_runtime_used_bytes") or {}
@@ -132,6 +133,9 @@ def summarize_used(used: dict[str, int], hbm_gib: float) -> dict:
     if not used:
         raise RuntimeError("no device memory counters found (wrong box, or the runtime is not up)")
     core, top = max(used.items(), key=lambda kv: kv[1])
+    if top < MIN_PLAUSIBLE * hbm_gib * GIB or top > 1.2 * hbm_gib * GIB:
+        raise RuntimeError(f"implausible reading: the fullest core shows {top / GIB:.3f} of {hbm_gib:.0f} GiB; "
+                           "no served model is that small or that large, so the counter is wrong or no server is up")
     return {"cores": len(used), "fullest": core, "used_bytes": top, "free_bytes": int(hbm_gib * GIB) - top,
             "used_gib": round(top / GIB, 3), "free_gib": round(hbm_gib - top / GIB, 3)}
 
@@ -277,6 +281,12 @@ def main(argv: list[str] | None = None) -> int:
             break
     verdict = evaluate(snapshots, steps, a.min_headroom_gib)
     report = {"snapshots": snapshots, "steps": steps, "verdict": verdict}
+    if not (a.monitor_json or a.monitor_cmd):
+        # The snapshots are taken between the steps. The driver's peak also holds what came and went inside one,
+        # but it counts from the loading of the driver, so an earlier server may have set it: recorded, no verdict.
+        report["peak_since_driver_load"] = summarize_used(read_sysfs(a.sysfs_root, a.lnc, "peak"), a.hbm_gib)
+        print(f"peak since the driver was loaded: {report['peak_since_driver_load']['used_gib']} GiB on "
+              f"{report['peak_since_driver_load']['fullest']} (recorded only)")
     if a.out:
         with open(a.out, "w") as f:
             json.dump(report, f, indent=1)
