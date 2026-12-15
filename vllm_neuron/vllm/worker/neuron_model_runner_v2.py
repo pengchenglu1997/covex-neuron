@@ -41,6 +41,7 @@ from vllm_neuron.snapshot.runner_hook import (
     SnapshotRunnerHook,
     check_v2_capture_config,
 )
+from vllm_neuron.utils.dcp_alignment import StepRow, dcp_prefill_cached_seq_len
 from vllm_neuron.utils.neuron_utils import model_forward_context
 from vllm_neuron.vllm.kv_connector import neuron_offloading_connector
 from vllm_neuron.vllm.lora.manager import NeuronLoRAManager
@@ -2424,6 +2425,14 @@ class NeuronModelRunnerV2:
             dense_kv_page_size,
         )
 
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import is_split_config
+
+        if is_split_config(kv_cache_config):
+            raise RuntimeError(
+                "The split KV pool (VLLM_NEURON_KV_SPLIT_POOL=1) is implemented only on "
+                "Neuron Model Runner V1: its two block counts are bound by the V1 runner. "
+                "Unset VLLM_USE_V2_MODEL_RUNNER, or unset the flag."
+            )
         if self._kv_cache_config is not None:
             raise RuntimeError(
                 "initialize_kv_cache called twice; the standalone V2 runner initializes the KV "
@@ -7449,15 +7458,21 @@ class NeuronModelRunnerV2:
         # tokens on every rank, which is this rank's share only when the cached
         # prefix covers whole virtual blocks. The scheduler's DCP-aligned buckets
         # and the dcp * block_size prefix-cache granularity keep it aligned.
-        if is_prefill and self._dcp_size > 1:
-            ownership_stride = self._dcp_size * self.block_sizes[0]
-            if cached_seq_len % ownership_stride != 0:
-                raise ValueError(
-                    "DCP prefill requires cached_seq_len to be divisible by "
-                    "decode_context_parallel_size * block_size "
-                    f"({self._dcp_size} * {self.block_sizes[0]} = "
-                    f"{ownership_stride}); got {cached_seq_len}."
-                )
+        if is_prefill and self._dcp_size > 1 and cached_seq_len:
+            dcp_prefill_cached_seq_len(
+                [
+                    StepRow(
+                        active_req_ids[0] if active_req_ids else "?",
+                        int(num_computed[0]),
+                        int(query_lens[0]),
+                        int(query_lens[0]),
+                    )
+                ],
+                cached_seq_len,
+                self._dcp_size,
+                self.block_sizes[0],
+                0,
+            )
         # APC-without-segmentation guard: a prefix-cache hit (num_computed>0) on SINGLE-SHOT prefill
         # (kv_segment_size==0) would run flash_attention, which cannot attend the cached prefix -> wrong
         # output. On Neuron, prefix caching requires segmented prefill. Fail loud rather than silently

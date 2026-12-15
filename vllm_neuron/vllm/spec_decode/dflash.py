@@ -188,6 +188,9 @@ class DFlashProposer:
     one block-parallel query pass to produce all speculative tokens.
     """
 
+    # The speculative method this proposer serves (DSparkProposer overrides it).
+    method_name = "dflash"
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -200,24 +203,36 @@ class DFlashProposer:
 
         self.draft_model_config = self.speculative_config.draft_model_config
         self.method = self.speculative_config.method
-        if self.method != "dflash":
+        if self.method != self.method_name:
             raise ValueError(
-                f"DFlashProposer requires method='dflash'; got {self.method!r}"
+                f"{type(self).__name__} requires method={self.method_name!r}; "
+                f"got {self.method!r}"
             )
 
         self.device = device
         self.on_device_sampling = on_device_sampling
         self.num_speculative_tokens = self.speculative_config.num_speculative_tokens
 
+        self._validate_config()
+
+        self.model: nn.Module | None = None
+        self.attn_layer_names: list[str] = []
+        self.capture_backend_model: nn.Module | None = None
+
+    def _validate_config(self) -> None:
         validate_dflash_config(
             self.num_speculative_tokens,
             self.vllm_config.scheduler_config.max_num_seqs,
             self.draft_model_config.hf_config,
         )
 
-        self.model: nn.Module | None = None
-        self.attn_layer_names: list[str] = []
-        self.capture_backend_model: nn.Module | None = None
+    def _metric_bucket_name(self, block_len: int) -> str:
+        """Label of the draft NEFF execution metric."""
+        return f"dflash_block{block_len}"
+
+    def _extra_model_inputs(self, batch_size: int, device: torch.device) -> dict:
+        """Extra keyword inputs of the draft model's forward (none for DFlash)."""
+        return {}
 
     def _build_noop_async_spec_correction_kwargs(
         self,
@@ -397,7 +412,12 @@ class DFlashProposer:
             **self._build_synthetic_inputs(num_tokens, num_reqs),
         )
 
-        if self.vllm_config.scheduler_config.async_scheduling:
+        # CPU compile traces on the meta device: the outputs hold no data, so the
+        # read-back that waits for the device would raise. Nothing to wait for.
+        if (
+            self.vllm_config.scheduler_config.async_scheduling
+            and not envs.VLLM_NEURON_CPU_COMPILE
+        ):
             for out in draft_output:
                 if torch.is_tensor(out):
                     out.cpu()
@@ -680,12 +700,13 @@ class DFlashProposer:
                 prev_num_draft_tokens=prev_num_draft_tokens,
                 req_indices_per_token=req_indices_per_token,
                 cur_num_draft_tokens=cur_num_draft_tokens,
+                **self._extra_model_inputs(batch_size, device),
             )
             draft_token_ids, drafts_only = model_output[:2]
 
         if not is_warmup:
             NEFF_EXECUTION_COUNT.labels(
                 model_name=self.speculative_config.model,
-                bucket_name=f"dflash_block{block_len}",
+                bucket_name=self._metric_bucket_name(block_len),
             ).inc()
         return draft_token_ids, drafts_only

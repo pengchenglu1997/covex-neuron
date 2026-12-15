@@ -1243,8 +1243,39 @@ def _apply_max_concurrent_batches(vllm_config_cls: type) -> None:
     )
 
 
+DSPARK_V1_FEATURE = "dspark speculative decoding"
+DSPARK_DRAFT_ARCHITECTURES = frozenset({"Qwen3DSparkModel", "DSparkDraftModel"})
+
+
+def is_neuron_dspark_draft(vllm_config: "VllmConfig") -> bool:
+    """Whether the draft is a DSpark checkpoint, which the Neuron V1 runner drafts (DSparkProposer)."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None or getattr(spec, "method", None) != "dspark":
+        return False
+    draft = getattr(spec, "draft_model_config", None)
+    return bool(DSPARK_DRAFT_ARCHITECTURES.intersection(getattr(draft, "architectures", None) or []))
+
+
+def _apply_dspark_v1_patch(vllm_config_cls: type) -> None:
+    """vLLM 0.32 rejects method dspark on the V1 runner ("implemented only by the V2 GPU model runner"). On Neuron
+    the V1 runner implements it, so drop that one entry for a DSpark draft; every other upstream V1 check stays."""
+    original = vllm_config_cls.__dict__.get("_get_v1_model_runner_unsupported_features")
+    if original is None or getattr(original, "_neuron_dspark_patch", False):
+        return
+
+    def get_v1_unsupported(vllm_config: "VllmConfig") -> list[str]:
+        unsupported = original(vllm_config)
+        if is_neuron_dspark_draft(vllm_config):
+            unsupported = [f for f in unsupported if f != DSPARK_V1_FEATURE]
+        return unsupported
+
+    get_v1_unsupported._neuron_dspark_patch = True  # type: ignore[attr-defined]
+    vllm_config_cls._get_v1_model_runner_unsupported_features = get_v1_unsupported
+
+
 def _apply_neuron_policy_patch(vllm_config_cls: type) -> None:
     _apply_max_concurrent_batches(vllm_config_cls)
+    _apply_dspark_v1_patch(vllm_config_cls)
     use_model_runner_property = vllm_config_cls.__dict__["use_v2_model_runner"]
     if getattr(use_model_runner_property.fget, "_neuron_policy_patch", False):
         return

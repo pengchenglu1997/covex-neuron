@@ -24,6 +24,7 @@ MODEL_PATH = os.environ.get("ERGO_MODEL_PATH")
 TOKENIZER_PATH = os.environ.get("ERGO_TOKENIZER_PATH", MODEL_PATH)
 
 pytestmark = [
+    pytest.mark.device,
     pytest.mark.skipif(not glob.glob("/dev/neuron*"), reason="needs Neuron devices (trn2.48xlarge)"),
     pytest.mark.skipif(not MODEL_PATH, reason="set ERGO_MODEL_PATH to the Amazon-FMR/Ergo checkpoint"),
 ]

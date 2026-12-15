@@ -28,6 +28,13 @@ def test_window_512_rounds_to_a_tile_per_core(lnc2, bs):
     assert swa_blocks(runner, 512, 32, bs) == 24
 
 
+@pytest.mark.parametrize("bs", [1, 8, 32])
+def test_window_512_at_block_16_spans_the_same_tokens(lnc2, bs):
+    # BF16 sliding layers at block 16 (--kv-cache-dtype-skip-layers sliding_window):
+    # 33 blocks -> 40 (P_MAX) -> 48 = 768 tokens, the same span as 24 x 32
+    assert swa_blocks(runner, 512, 16, bs) == 48
+
+
 @pytest.mark.parametrize("bs", [8, 32])
 def test_window_128_unchanged(lnc2, bs):
     # GPT-OSS window: 9 blocks of 16 -> 16 = 256 tokens, already a tile per core

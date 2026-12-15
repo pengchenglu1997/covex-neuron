@@ -60,6 +60,7 @@ PRs that don't change runtime behavior (docs, CI, tests, the upstream sync) take
 
 - Each PR needs one approving review from a code owner (see `.github/CODEOWNERS`).
 - The **benchmark-gate** check must pass. It verifies that the PR template's benchmark section is filled in and that a results file is in the diff.
+- The **cpu-tests** check runs ruff on the changed python files and the CPU test groups of [`scripts/cpu-tests.sh`](scripts/cpu-tests.sh) (no Neuron device). Run the same command locally before you push: `scripts/cpu-tests.sh all lint`. Tests that need a device carry the `device` marker, minutes-long CPU tests carry `slow`; both stay out of the default run.
 
 ## 6. Upstream sync
 

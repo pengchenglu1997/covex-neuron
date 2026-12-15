@@ -37,6 +37,14 @@ def apply_patches():
 
     apply_kill_process_tree_patch()
 
+    # Split KV block pools (FP8 global / BF16 sliding). Installs nothing unless
+    # VLLM_NEURON_KV_SPLIT_POOL=1, so the stock path is untouched.
+    from vllm_neuron.vllm.patches.split_kv_pool_patch import (
+        apply_split_kv_pool_patch,
+    )
+
+    apply_split_kv_pool_patch()
+
     # patches/jf_grammar_patch.py wraps a specific
     # StructuredOutputManager and is applied from NeuronScheduler.__init__.
 

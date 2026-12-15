@@ -174,7 +174,7 @@ def _kv_cache_sizing(vllm_config: "VllmConfig") -> dict[str, Any]:
          'kv_headroom_gib', 'num_gpu_blocks_override']
     """
     cache_config = getattr(vllm_config, "cache_config", None)
-    return {
+    sizing = {
         "gpu_memory_utilization": getattr(cache_config, "gpu_memory_utilization", None),
         "num_gpu_blocks_override": getattr(
             cache_config, "num_gpu_blocks_override", None
@@ -183,6 +183,11 @@ def _kv_cache_sizing(vllm_config: "VllmConfig") -> dict[str, Any]:
         "kv_cap_fraction": envs.VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION,
         "kv_headroom_gib": envs.VLLM_NEURON_RESERVED_HEADROOM_GIB,
     }
+    if envs.VLLM_NEURON_KV_SPLIT_POOL:
+        # The split pool gives the sliding layers a block count of their own. The
+        # keys are added only when it is on, so every key of a run without it stays.
+        sizing["kv_split_sliding_blocks"] = envs.VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS
+    return sizing
 
 
 def _prefix_match_unit(vllm_config: "VllmConfig") -> int | None:

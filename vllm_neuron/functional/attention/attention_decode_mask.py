@@ -398,6 +398,64 @@ def gen_attention_decode_mask(
     )
 
 
+def gen_dcp_verify_mask(
+    local_filled: Tensor,
+    owner: Tensor,
+    bs: int,
+    q_head: int,
+    s_active: int,
+    s_prior: int,
+    block_len: int,
+    kv_heads: int = 1,
+) -> Tensor:
+    """Full decode mask of a DCP verify block: ``s_active`` query tokens per request, one per-rank threshold each.
+
+    Under DCP a rank holds every ``dcp_size``-th block of a request. Query token ``j`` of a request sits at global
+    position ``n + j`` and reads this rank's slots below ``local_filled[b, j]`` (the block's own earlier tokens are
+    already in the cache, so they are prior slots of later queries). Its own K/V come through the kernel's active
+    section, which holds the last ``s_active`` slots of the window: key ``i`` is visible to query ``j`` only when
+    ``i == j`` and this rank owns the token (``owner[b, j]``), so the cross-rank merge counts it once.
+    ``gen_attention_decode_mask`` cannot build this mask: its prior threshold is one value per request.
+
+    The s_prior axis is in the block-KV layout of the decode kernel, as in ``gen_attention_decode_mask``.
+    Pure torch (no in-place write on a view), so it traces into the decode graph; ``uint8`` like the kernel's mask.
+
+    Args:
+        local_filled: [bs, s_active] slots of this rank below each query's position (float32 or int).
+        owner:        [bs, s_active] 1 where this rank owns the query's own token, else 0.
+        bs:           Requests of the call.
+        q_head:       Query heads after the DCP gather.
+        s_active:     Query tokens per request.
+        s_prior:      Local window length (block table columns x block length), a multiple of ``P_MAX``.
+        block_len:    Block length of the cache.
+        kv_heads:     KV heads of the cache on this rank.
+
+    Returns:
+        uint8 tensor [s_prior, bs, q_head, s_active] with values in {0, 1}.
+
+    Example:
+        >>> m = gen_dcp_verify_mask(torch.tensor([[0.0, 1.0]]), torch.ones(1, 2), 1, 2, 2, 128, 32)
+        >>> m.shape, int(m.sum())  # query 1 reads slot 0; each query keeps its own active slot
+        (torch.Size([128, 1, 2, 2]), 8)
+    """
+    if s_prior % P_MAX != 0:
+        raise ValueError(f"s_prior ({s_prior}) must be divisible by {P_MAX}")
+    if block_len <= 0:
+        raise ValueError("gen_dcp_verify_mask needs a block KV cache (block_len > 0)")
+    device = local_filled.device
+    block_len = _resize_block_len(block_len, bs, q_head, s_active, s_prior, kv_heads=kv_heads)
+    pos = _build_block_kv_iota(s_prior, block_len, device, torch.float32).view(s_prior, 1, 1)
+    lf = local_filled.to(torch.float32).view(1, bs, s_active)
+    prior = pos < lf  # [s_prior, bs, s_active]
+    tail = s_prior - s_active
+    is_tail = pos >= tail  # [s_prior, 1, 1]
+    key = (pos - tail).clamp(min=0, max=s_active - 1)  # active key index of a tail slot
+    query = torch.arange(s_active, device=device, dtype=torch.float32).view(1, 1, s_active)
+    active = (key == query) & (owner.to(torch.float32).view(1, bs, s_active) > 0)
+    mask = torch.where(is_tail, active, prior).to(torch.uint8)  # [s_prior, bs, s_active]
+    return mask.unsqueeze(2).expand(s_prior, bs, q_head, s_active).contiguous()
+
+
 def _gen_mask_via_kernel(
     pos_ids: Tensor,
     bs: int,

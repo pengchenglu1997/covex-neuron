@@ -10,12 +10,50 @@ quantization block aside (``ergo_quantization``). The MXFP4 experts are
 converted to FP8 by the model's own loader.
 """
 
+import os
 from dataclasses import dataclass, field
 
 import torch
 from transformers import PretrainedConfig
 
 from vllm_neuron.model.neuron_config import NeuronConfig
+
+
+NUM_LAYERS_ENV = "VLLM_NEURON_ERGO_NUM_LAYERS"
+ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
+
+
+def last_layer_attn_only() -> bool:
+    """True when ``VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY=1``: the last built layer stops
+    after its attention block (its MLP is skipped). Together with ``NUM_LAYERS`` this
+    puts the model output at any stage boundary, for the layer trace tool. Debug only:
+    the output is not that of the full model."""
+    raw = os.environ.get(ATTN_ONLY_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise ValueError(f"{ATTN_ONLY_ENV}={raw!r} must be 1 or 0")
+
+
+def layer_limit(total: int) -> int:
+    """How many decoder layers to build: ``total``, or the first N when
+    ``VLLM_NEURON_ERGO_NUM_LAYERS=N`` is set (a truncated model for quick bring-up).
+
+    The layer pattern is kept: layer i is the same kind (sliding or global, dense or
+    MoE) as in the full model, and the final norm and LM head stay. The checkpoint's
+    later layers are never read. The output is not that of the full model.
+    """
+    raw = os.environ.get(NUM_LAYERS_ENV, "").strip()
+    if not raw:
+        return total
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f"{NUM_LAYERS_ENV}={raw!r} is not an integer") from None
+    if not 1 <= n <= total:
+        raise ValueError(f"{NUM_LAYERS_ENV}={n} must be between 1 and the model's {total} layers")
+    return n
 
 
 class ErgoHFConfig(PretrainedConfig):
@@ -75,6 +113,11 @@ class ErgoHFConfig(PretrainedConfig):
             for i in range(num_hidden_layers)
         ]
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        # Truncated bring-up: vLLM sizes everything from this config, so cut it here.
+        n = layer_limit(self.num_hidden_layers)
+        if n != self.num_hidden_layers:
+            self.num_hidden_layers = n
+            self.layer_types = list(self.layer_types)[:n]
 
     def __setattr__(self, key, value):
         # vLLM copies ``quantization_config`` from the raw config.json onto the
@@ -121,6 +164,10 @@ class ErgoConfig:
     neuron_config: NeuronConfig | None = None
 
     def __post_init__(self):
+        n = layer_limit(self.num_hidden_layers)
+        if n != self.num_hidden_layers:  # no-op when the HF config was already cut
+            self.num_hidden_layers = n
+            self.layer_types = list(self.layer_types)[:n]
         if not self.layer_types:
             n = self.global_attention_every_n_layers
             self.layer_types = [

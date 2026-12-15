@@ -15,10 +15,23 @@ logger = logging.getLogger(__name__)
 VALIDATED_TP = 64
 VALIDATED_DCP = 8
 SUPPORTED_KV_CACHE_DTYPES = ("auto", "bfloat16")
+# FP8 KV needs the packed (5-D) K layout: Ergo runs with prefix caching and DCP,
+# both of which need segmented prefill, and the segmented kernels can only read
+# an FP8 K cache in the packed layout. e5m2 is excluded (the packed layout
+# reinterprets e4m3fn bit pairs as BF16).
+PACKED_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
+# FP8 KV is for the global layers only: the sliding-window layers keep BF16 KV.
+FP8_KV_SKIP_LAYERS_FLAG = "--kv-cache-dtype-skip-layers sliding_window"
 
 
 def validate(
-    hf_config: PretrainedConfig, tp: int, dcp: int, kv_cache_dtype: str, lnc: int = 2
+    hf_config: PretrainedConfig,
+    tp: int,
+    dcp: int,
+    kv_cache_dtype: str,
+    lnc: int = 2,
+    fp8_packed_kv: bool = False,
+    kv_cache_dtype_skip_layers: list[str] | tuple[str, ...] = (),
 ) -> None:
     """Raise ValueError, with the fix, for settings Ergo cannot run with; warn for untested ones."""
     if lnc != 2:
@@ -36,9 +49,28 @@ def validate(
     experts = hf_config.num_experts
     q_heads = hf_config.num_attention_heads
     kv_heads = hf_config.num_key_value_heads
-    if kv_cache_dtype not in SUPPORTED_KV_CACHE_DTYPES:
+    if kv_cache_dtype in PACKED_FP8_KV_CACHE_DTYPES and not fp8_packed_kv:
         raise ValueError(
-            f"Ergo (contrib) is validated with a BF16 KV cache only, got "
+            f"Ergo with --kv-cache-dtype {kv_cache_dtype} needs the packed FP8 K cache "
+            f"(prefix caching and DCP need segmented prefill, which cannot read a "
+            f"non-packed FP8 cache). Add 'fp8_packed_kv': true to neuron_config, "
+            f"or use --kv-cache-dtype auto."
+        )
+    if (
+        kv_cache_dtype in PACKED_FP8_KV_CACHE_DTYPES
+        and "sliding_window" not in (kv_cache_dtype_skip_layers or ())
+    ):
+        raise ValueError(
+            f"Ergo keeps the sliding-window layers' KV cache in BF16; FP8 KV is for the "
+            f"global layers only. Add {FP8_KV_SKIP_LAYERS_FLAG} to --kv-cache-dtype "
+            f"{kv_cache_dtype}, or use --kv-cache-dtype auto."
+        )
+    if (
+        kv_cache_dtype not in SUPPORTED_KV_CACHE_DTYPES
+        and kv_cache_dtype not in PACKED_FP8_KV_CACHE_DTYPES
+    ):
+        raise ValueError(
+            f"Ergo (contrib) supports a BF16 or packed FP8 (e4m3) KV cache, got "
             f"--kv-cache-dtype {kv_cache_dtype}. Use --kv-cache-dtype auto."
         )
     if experts % tp or q_heads % tp or tp % kv_heads:
@@ -73,6 +105,13 @@ class ErgoForCausalLM(nn.Module):
     """
 
     is_text_generation_model = True
+    # The DCP (global) layers run a speculative verify block as one-token rows
+    # (model.py, ErgoAttention.forward_decode), so the platform lets DSpark run
+    # with DCP for this model.
+    supports_dcp_row_verify = True
+    # The verify graph applies speculative_config rejection_sample_method
+    # "synthetic" (model.py, ErgoForCausalLM.__init__ and forward).
+    supports_synthetic_acceptance = True
 
     def __init__(
         self,
@@ -116,11 +155,14 @@ class ErgoForCausalLM(nn.Module):
 
         if neuron_config is None:
             neuron_config = text_neuron_config
+        cache_config = get_current_vllm_config().cache_config
         validate(
             hf_config,
             tp=get_tp_group().world_size,
             dcp=get_dcp_group().world_size,
-            kv_cache_dtype=get_current_vllm_config().cache_config.cache_dtype,
+            kv_cache_dtype=cache_config.cache_dtype,
             lnc=get_logical_nc_config(),
+            fp8_packed_kv=bool(getattr(neuron_config, "fp8_packed_kv", False)),
+            kv_cache_dtype_skip_layers=cache_config.kv_cache_dtype_skip_layers,
         )
         return Model.from_configs(hf_config, neuron_config)

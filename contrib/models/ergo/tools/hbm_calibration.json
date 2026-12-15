@@ -1,0 +1,160 @@
+{
+  "_comment": "Measured device numbers behind tools/hbm_budget.py. 'profiles' hold the non-tensor constants; 'runs' are past server starts the tool must reproduce (python hbm_budget.py --calibrate). Sizes in MiB unless a key says GiB. Table figures are the runtime's memory table printed at an allocation failure (all values per logical core, i.e. both physical cores of one HBM).",
+  "hbm_gib": 24.0,
+  "usable_gib": 23.5,
+  "usable_note": "Two NEFF-load failures happened with 0.43 and 0.46 GiB nominally free (23.57 and 23.54 GiB in use), so the last ~0.45 GiB of an HBM is not allocatable. 23.5 is a round value below both.",
+  "profiles": {
+    "bf16": {
+      "graph_mib": 93.0,
+      "scratch_mib": 576.0,
+      "rings_mib": 735.6,
+      "extra_tensors_mib": 131.0,
+      "graphs_per_decode_target": 1,
+      "prefill_graphs": 1,
+      "fit_from": ["bf16-0.86"],
+      "note": "graph_mib = (non-tensor 3079.2 - scratch 576 - collective rings 735.6) / 19 graphs. extra_tensors_mib = measured tensors minus (weights + KV pool); unexplained, about 0.128 GiB. Used for FP8 KV too (same graph kinds); not measured there."
+    },
+    "dspark": {
+      "graph_mib": 150.6,
+      "scratch_mib": 640.0,
+      "rings_mib": 0.0,
+      "extra_tensors_mib": -122.0,
+      "graphs_per_decode_target": 3,
+      "prefill_graphs": 2,
+      "fit_from": ["dspark-0.80-6b", "dspark-0.78-6b"],
+      "note": "graph_mib = mean of (non-tensor - scratch) / graphs loaded over the two failure tables (146.6 and 154.7). extra_tensors_mib = measured tensors minus (accounted weights + KV pool); -122 is the drafter's embedding and head sharing the target's tables (-128) plus about 6 of runtime tensors. Three graphs per decode target (verify, plain decode, drafter) and two prefill graphs."
+    }
+  },
+  "runs": [
+    {
+      "label": "bf16-0.86",
+      "date": "2026-12-12",
+      "profile": "bf16",
+      "mem": 0.86,
+      "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "bf16",
+      "measured": {
+        "weights_gib": 16.98,
+        "kv_budget_gib": 3.66,
+        "kv_tokens": 3162620,
+        "tensors_gib": 20.768,
+        "nontensor_mib": 3079.2,
+        "graphs_loaded": 19,
+        "used_at_failure_gib": 23.775
+      },
+      "outcome": "oom_in_serving",
+      "expect_fit": false,
+      "outcome_note": "All 19 graphs loaded; the first decode with 9 to 16 running requests and one context above 262,144 failed to allocate an 8 MiB output buffer."
+    },
+    {
+      "label": "bf16-0.82",
+      "date": "2026-12-12",
+      "profile": "bf16",
+      "mem": 0.82,
+      "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "bf16",
+      "measured": {
+        "weights_gib": 16.98,
+        "kv_budget_gib": 2.70,
+        "kv_tokens": 2332374
+      },
+      "outcome": "served",
+      "expect_fit": true,
+      "outcome_note": "Held a one-hour c24 run with 22 running requests."
+    },
+    {
+      "label": "dspark-0.80-6b",
+      "date": "2026-12-12",
+      "profile": "dspark",
+      "mem": 0.80,
+      "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "bf16",
+      "spec": "dspark",
+      "measured": {
+        "weights_gib": 17.56,
+        "kv_budget_gib": 1.64,
+        "kv_tokens": 1534646,
+        "tensors_gib": 19.081,
+        "nontensor_mib": 4598.8,
+        "graphs_loaded": 27,
+        "used_at_failure_gib": 23.572
+      },
+      "outcome": "oom_at_neff_load",
+      "expect_fit": false,
+      "outcome_note": "Failed to allocate 13.2 MB of model code while loading the 28th graph of 56."
+    },
+    {
+      "label": "dspark-0.78-6b",
+      "date": "2026-12-13",
+      "profile": "dspark",
+      "mem": 0.78,
+      "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "bf16",
+      "spec": "dspark",
+      "measured": {
+        "weights_gib": 17.56,
+        "kv_budget_gib": 1.16,
+        "kv_tokens": 1084733,
+        "tensors_gib": 18.601,
+        "nontensor_mib": 5061.6,
+        "graphs_loaded": 29,
+        "used_at_failure_gib": 23.544
+      },
+      "outcome": "oom_at_neff_load",
+      "expect_fit": false,
+      "outcome_note": "Failed to allocate 8.95 MB of model code while loading the 30th graph of 56."
+    },
+    {
+      "label": "dspark-0.78-b32",
+      "date": "2026-12-13",
+      "profile": "dspark",
+      "mem": 0.78,
+      "num_seqs_buckets": [32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "bf16",
+      "spec": "dspark",
+      "measured": {
+        "weights_gib": 17.56,
+        "kv_budget_gib": 1.16,
+        "kv_tokens": 1084733
+      },
+      "outcome": "loaded",
+      "expect_fit": true,
+      "outcome_note": "11 graphs per core; every graph loaded and the warm-up finished."
+    },
+    {
+      "label": "fp8-0.76-6b",
+      "date": "2026-12-13",
+      "profile": "bf16",
+      "mem": 0.76,
+      "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "fp8-global",
+      "fp8_carrier": "separate",
+      "measured": {
+        "weights_gib": 16.98,
+        "kv_budget_gib": 1.26,
+        "kv_tokens": 1851644
+      },
+      "outcome": "served",
+      "expect_fit": true,
+      "outcome_note": "Served a full gate run with FP8 global-layer KV and separate carriers."
+    }
+  ]
+}

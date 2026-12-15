@@ -40,6 +40,31 @@ if TYPE_CHECKING:
     # Select a guard filter for torch.compile. See
     # get_precompile_guard_filter_fn(). "" keeps every guard.
     VLLM_NEURON_PRECOMPILE_GUARD_FILTER: str = ""
+    # Scheduler options; when set, each overrides the neuron_config key of the
+    # same name. See NeuronScheduler.__init__.
+    VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP: Optional[str] = None
+    VLLM_NEURON_DECODE_STEPS_PER_PREFILL: Optional[str] = None
+    VLLM_NEURON_DECODE_TARGET_MS: Optional[str] = None
+    VLLM_NEURON_PREFIX_REFRESH_S: Optional[str] = None
+    VLLM_NEURON_TTFT_GUARD_S: Optional[str] = None
+    VLLM_NEURON_TTFT_GUARD_TARGET_MS: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
+    VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
+    # Path of a key=value file the scheduler re-reads for the scheduler
+    # options above while the server runs (benchmark sweeps). See NeuronScheduler.
+    VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
+    # Path of a jsonl file for the prefix-cache eviction and request admission log
+    # (rank 0 only; unset: off). The control file's eviction_log key switches it on
+    # and off while the server runs; this is its start-up value. See
+    # vllm_neuron/vllm/core/eviction_log.py.
+    VLLM_NEURON_EVICTION_LOG: Optional[str] = None
+    # File the scheduler appends one jsonl record per engine step to (sched_ms, step
+    # time, engine gap, kind, rows, tokens; engine-core process only, workers are not
+    # timed). Unset: no trace, no file. See
+    # vllm_neuron/vllm/core/step_trace.py. The control file's step_trace key switches
+    # it on and off while the server runs; this is its start-up value.
+    VLLM_NEURON_STEP_TRACE: Optional[str] = None
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -49,6 +74,11 @@ if TYPE_CHECKING:
     VLLM_NEURON_MIN_KV_BUDGET_GIB: float = 1.0
     VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION: float = 0.30
     VLLM_NEURON_RESERVED_HEADROOM_GIB: float | None = None
+    # Split KV block-id space: global (FP8) layers and sliding (BF16) layers get their
+    # own block pools and buffers. Off by default. See patches/split_kv_pool_patch.py.
+    VLLM_NEURON_KV_SPLIT_POOL: bool = False
+    VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS: int = 4600
+    VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS: int = 1
     VLLM_NEURON_WORKER_TERMINATION_TIMEOUT: int = 5
     VLLM_NEURON_NIXL_PROGRESS_THREAD_DELAY_US: int = 0
     # Build the NIXL agent with reader-writer thread sync. On by default; 0 keeps NIXL's NONE.
@@ -108,6 +138,27 @@ if TYPE_CHECKING:
     # Maximum total size of the staged LoRA adapter files, in GB. The files are
     # in host RAM and count against the memory limit of the container.
     VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB: float = 16.0
+    # Attention window of the DSpark drafter, in tokens (capped by the
+    # checkpoint's sliding_window). Its KV ring holds window + block_size rows
+    # per tracked request. Unset (None) serves the window the checkpoint ships
+    # (32768 for Amazon-FMR/Ergo-dspark); set 4096 for the earlier reduced window.
+    VLLM_NEURON_DSPARK_WINDOW: int | None = None
+    # DSpark drafter attention over its KV ring: 0 = torch (gathers every request's ring and runs in FP32),
+    # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
+    # filled). Same math on the same BF16 ring.
+    VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
+    # Speculation off above this context length (tokens; 0 = no limit): when the
+    # longest sequence in the batch reaches it, the batch decodes one token per
+    # step, as near max_model_len. For comparing verify cost at long contexts.
+    VLLM_NEURON_SPEC_MAX_CONTEXT: int = 0
+    # Log speculation statistics (rows not speculated, accept-length histogram)
+    # every N spec-decode steps; 0 = off. Reads the sampler output on the host
+    # every step while on: for diagnosis, not for timed runs.
+    VLLM_NEURON_SPEC_STATS_EVERY: int = 0
+    # Path prefix: each worker appends one JSON line per model step (the time split
+    # of the step: scheduler gap, target call, sampling, drafter, ring clear, host)
+    # to <prefix>.<pid>.jsonl. Empty = off. See vllm_neuron/vllm/spec_decode/step_timing.py.
+    VLLM_NEURON_SPEC_STEP_TIMING: str = ""
     VLLM_NEURON_SKIP_PREFILL_WARMUP: bool = False
     VLLM_NEURON_SKIP_DECODE_WARMUP: bool = False
     VLLM_NEURON_PROFILE_WARMUP_DECODE: bool = False
@@ -190,6 +241,13 @@ def maybe_convert_int(value: str | None) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _requested_sliding_blocks() -> int:
+    """S of the split KV pool. The parser is the one the patch uses."""
+    from vllm_neuron.vllm.patches.split_kv_pool_patch import requested_sliding_blocks
+
+    return requested_sliding_blocks()
 
 
 def optional_perf_int(name: str) -> int:
@@ -328,10 +386,61 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB": lambda: float(
         os.getenv("VLLM_NEURON_LORA_LOCAL_CACHE_MAX_GB", "16")
     ),
+    "VLLM_NEURON_DSPARK_WINDOW": lambda: (
+        int(os.environ["VLLM_NEURON_DSPARK_WINDOW"])
+        if os.getenv("VLLM_NEURON_DSPARK_WINDOW", "") != ""
+        else None
+    ),
+    "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
+    ),
+    "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
+    ),
+    "VLLM_NEURON_SPEC_STATS_EVERY": lambda: int(
+        os.getenv("VLLM_NEURON_SPEC_STATS_EVERY", "0")
+    ),
+    "VLLM_NEURON_SPEC_STEP_TIMING": lambda: os.getenv(
+        "VLLM_NEURON_SPEC_STEP_TIMING", ""
+    ),
     # Guard filter for torch.compile: "", "off", "portable" or "skip_all"
     "VLLM_NEURON_PRECOMPILE_GUARD_FILTER": lambda: (
         os.getenv("VLLM_NEURON_PRECOMPILE_GUARD_FILTER", "").strip().lower()
     ),
+    # Scheduler options (prefill_chunks_per_decode_step, decode_steps_per_prefill,
+    # decode_target_ms). When set, each overrides the neuron_config key of the
+    # same name. Environment variables are not part of vLLM's config hash, so
+    # switching a scheduler option this way keeps the precompile cache warm;
+    # the same option in --additional-config changes the hash and the next
+    # start traces the model again.
+    "VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP": lambda: os.getenv(
+        "VLLM_NEURON_PREFILL_CHUNKS_PER_DECODE_STEP"
+    ),
+    "VLLM_NEURON_DECODE_STEPS_PER_PREFILL": lambda: os.getenv(
+        "VLLM_NEURON_DECODE_STEPS_PER_PREFILL"
+    ),
+    "VLLM_NEURON_DECODE_TARGET_MS": lambda: os.getenv("VLLM_NEURON_DECODE_TARGET_MS"),
+    # prefix_refresh_s, ttft_guard_s, ttft_guard_target_ms: see NeuronScheduler.
+    "VLLM_NEURON_PREFIX_REFRESH_S": lambda: os.getenv("VLLM_NEURON_PREFIX_REFRESH_S"),
+    "VLLM_NEURON_TTFT_GUARD_S": lambda: os.getenv("VLLM_NEURON_TTFT_GUARD_S"),
+    "VLLM_NEURON_TTFT_GUARD_TARGET_MS": lambda: os.getenv(
+        "VLLM_NEURON_TTFT_GUARD_TARGET_MS"
+    ),
+    # waiting_order (fcfs | uncached_first | aged_cost), waiting_order_age_s,
+    # waiting_order_boost: see NeuronScheduler.
+    "VLLM_NEURON_WAITING_ORDER": lambda: os.getenv("VLLM_NEURON_WAITING_ORDER"),
+    "VLLM_NEURON_WAITING_ORDER_AGE_S": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_AGE_S"
+    ),
+    "VLLM_NEURON_WAITING_ORDER_BOOST": lambda: os.getenv(
+        "VLLM_NEURON_WAITING_ORDER_BOOST"
+    ),
+    "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
+        "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
+    ),
+    "VLLM_NEURON_EVICTION_LOG": lambda: os.getenv("VLLM_NEURON_EVICTION_LOG"),
+    # Per-step jsonl trace of the engine loop; unset (or empty) is off.
+    "VLLM_NEURON_STEP_TRACE": lambda: os.getenv("VLLM_NEURON_STEP_TRACE") or None,
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600
@@ -378,6 +487,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         maybe_convert_float(os.getenv("VLLM_NEURON_RESERVED_HEADROOM_GIB"))
         if os.getenv("VLLM_NEURON_RESERVED_HEADROOM_GIB") is not None
         else None
+    ),
+    # Split KV pool (FP8 global layers / BF16 sliding layers in separate block pools).
+    "VLLM_NEURON_KV_SPLIT_POOL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_KV_SPLIT_POOL")) or False
+    ),
+    # Block ids of the sliding pool (S). One parser: requested_sliding_blocks() in
+    # patches/split_kv_pool_patch.py (unset or empty is 4600; 0 or invalid raises).
+    "VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS": lambda: _requested_sliding_blocks(),
+    # Prefills that run at the same time, for the start-up check of S only.
+    "VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS": lambda: (
+        maybe_convert_int(os.getenv("VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS")) or 1
     ),
     # Local cache directory for model checkpoints
     "VLLM_NEURON_CHECKPOINT_CACHE": lambda: os.getenv(

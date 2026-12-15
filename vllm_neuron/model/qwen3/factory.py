@@ -182,3 +182,28 @@ class DFlashQwen3ForCausalLM(nn.Module):
                 "Quantized DFlash draft checkpoints are not supported. "
                 "Use an unquantized BF16 draft model."
             )
+
+
+class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
+    """Factory for the Qwen3 DSpark drafter (``DSparkDraftModel`` / ``Qwen3DSparkModel``)."""
+
+    @classmethod
+    def _select_implementation(
+        cls,
+        config: PretrainedConfig,
+        start_layer_idx: int,
+        neuron_config: NeuronConfig | None = None,
+    ) -> nn.Module:
+        cls._validate_config(config)
+        if getattr(config, "draft_vocab_size", None) not in (None, config.vocab_size):
+            raise ValueError(
+                "Reduced-vocabulary DSpark checkpoints (draft_vocab_size < vocab_size) "
+                "are not supported: the drafter borrows the target's full LM head."
+            )
+        from .dspark_model import DSparkQwen3ForCausalLM as Model
+
+        return Model.from_configs(
+            config=config,
+            start_layer_idx=start_layer_idx,
+            neuron_config=neuron_config,
+        )
