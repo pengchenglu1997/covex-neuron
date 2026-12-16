@@ -267,6 +267,9 @@ def _model_graph_switches() -> dict[str, str]:
         # on/off switches of the Ergo graph: listed only while on
         if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
             switches[name] = "1"
+    if os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") != "1":
+        # the K write of a packed FP8 pool as torch ops instead of the kernel (the default): other decode graphs
+        switches["VLLM_NEURON_ERGO_KV_WRITE_KERNEL"] = "0"
     from vllm_neuron.utils.prefill_pack import pack_size
 
     if pack_size() > 1:

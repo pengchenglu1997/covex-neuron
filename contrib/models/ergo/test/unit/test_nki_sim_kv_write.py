@@ -121,3 +121,123 @@ def test_the_two_bytes_of_a_slot_from_two_calls():
     second = _run(first, rows[:1] + 1, [2 * BLOCK + 7])
     assert torch.equal(second[2, 3, :, 0], rows[0])
     assert torch.equal(second[2, 3, :, 1], rows[0] + 1)
+
+
+def test_edge_slots_in_a_pool_bound_as_fp8():
+    """The model binds the pool as FP8, 5-D: the first and the last page, the first and last slot of a page, both lanes."""
+    import ml_dtypes
+
+    slots = [1 * BLOCK + 0, (PAGES - 1) * BLOCK + BLOCK - 1, 7 * BLOCK + BLOCK - 2, 9 * BLOCK + 1, (PAGES - 2) * BLOCK + 0]
+    pool, rows = _case(slots, 21)
+    k = pool.numpy().copy().reshape(PAGES, 1, BLOCK // 2, D, 2).view(ml_dtypes.float8_e4m3fn)
+    nki.simulate(kv_write_packed_k_kernel)(K=k, k_new=rows.numpy(), slot=np.array(slots, dtype=np.int32).reshape(-1, 1))
+    got = torch.from_numpy(k.view(np.uint8).reshape(pool.shape))
+    assert torch.equal(got, _torch_write(pool, rows, slots))
+    assert torch.equal(got[0], pool[0])
+
+
+_LAUNCHES = []
+
+
+def _simulated_wrap_nki(kernel):
+    """Stands for ``wrap_nki``: ``wrap(kernel)[lnc](**tensors)`` runs the kernel in the simulator on the bytes of the
+    tensors, in place."""
+    import ml_dtypes
+
+    class _Launch:
+        def __getitem__(self, lnc):
+            def run(**tensors):
+                _LAUNCHES.append(kernel)
+                args = {}
+                for name, t in tensors.items():
+                    fp8 = t.dtype == torch.float8_e4m3fn
+                    arr = t.view(torch.uint8).numpy() if fp8 else t.numpy()
+                    args[name] = arr.view(ml_dtypes.float8_e4m3fn) if fp8 else arr
+                nki.simulate(kernel)(**args)
+
+            return run
+
+    return _Launch()
+
+
+def _model_write(use_kernel, monkeypatch, slot_mapping, seed):
+    """``ErgoAttention._write_kv`` of a decode step on a plain FP8 packed pool, through the kernel or the torch write."""
+    import libtorch_neuronx_lite.nki.nki_hop as hop
+    import vllm_neuron.utils.neuron_utils as NU
+
+    monkeypatch.setattr(NU, "can_run_kernel", lambda *a, **kw: use_kernel)
+    monkeypatch.setattr(hop, "wrap_nki", _simulated_wrap_nki)
+    pool, _ = _case([0], seed)
+    k = pool.view(torch.float8_e4m3fn).reshape(PAGES, 1, BLOCK // 2, D, 2).clone()
+    v = torch.zeros(PAGES, 1, BLOCK, D, dtype=torch.float8_e4m3fn)
+    a = M.ErgoAttention.__new__(M.ErgoAttention)
+    torch.nn.Module.__init__(a)
+    a._kv_view, a.k_cache, a.v_cache, a.fp8_packed = None, k, v, True
+    a.num_kv_heads_per_rank, a.head_dim, a.sliding_window = 1, D, None
+    a.k_scale = a.v_scale = torch.ones(1, 1, dtype=torch.bfloat16)
+    g = torch.Generator().manual_seed(seed)
+    rows = (torch.randn(len(slot_mapping), 1, D, generator=g) * 3).bfloat16()
+    a._write_kv(rows, rows, torch.tensor(slot_mapping), BLOCK, prescaled=True, one_row_per_slot=True)
+    return a.k_cache.view(torch.uint8).clone(), a.v_cache.view(torch.uint8).clone()
+
+
+def test_the_model_write_through_the_kernel_leaves_the_same_cache_as_the_torch_write(monkeypatch):
+    """Every byte of K and V after ``_write_kv``: first and last page, both lanes, several rows, padding rows (-1 and the
+    null page) in between. The kernel path is the simulator on the pool as bound (FP8, 5-D)."""
+    slot_mapping = [BLOCK + 0, -1, (PAGES - 1) * BLOCK + BLOCK - 1, 5 * BLOCK + 6, 0, 12 * BLOCK + 7, (PAGES - 2) * BLOCK + 2]
+    _LAUNCHES.clear()
+    want_k, want_v = _model_write(False, monkeypatch, slot_mapping, 5)
+    assert _LAUNCHES == []  # the reference is the torch write
+    got_k, got_v = _model_write(True, monkeypatch, slot_mapping, 5)
+    assert len(_LAUNCHES) == 1  # one launch of the kernel for the step
+    assert torch.equal(got_k, want_k)
+    assert torch.equal(got_v, want_v)
+    start_k, _ = _model_write(True, monkeypatch, [-1, -1], 5)  # all rows dead: the pool as it was
+    assert not torch.equal(got_k, start_k)
+
+
+def test_a_pool_past_the_slot_limit_keeps_the_torch_write(monkeypatch):
+    import types
+
+    import vllm_neuron.utils.neuron_utils as NU
+
+    monkeypatch.setattr(NU, "can_run_kernel", lambda *a, **kw: True)
+
+    def layer(pages):
+        pool = torch.empty(pages, 1, BLOCK // 2, 128, 2, dtype=torch.float8_e4m3fn, device="meta")
+        return types.SimpleNamespace(k_cache=pool, sliding_window=None)
+
+    limit = (1 << 24) // BLOCK
+    assert M.ErgoAttention._k_write_by_kernel(layer(limit - 1), None, 1)
+    assert not M.ErgoAttention._k_write_by_kernel(layer(limit), None, 1)
+
+
+def test_the_switch_is_in_the_compile_cache_key_only_while_off(monkeypatch):
+    from vllm_neuron.vllm import inductor_cache as IC
+
+    name = "VLLM_NEURON_ERGO_KV_WRITE_KERNEL"
+    monkeypatch.delenv(name, raising=False)
+    assert name not in IC._model_graph_switches()
+    monkeypatch.setenv(name, "1")
+    assert name not in IC._model_graph_switches()
+    monkeypatch.setenv(name, "0")
+    assert IC._model_graph_switches()[name] == "0"
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 17, 128, 130])
+def test_two_cores_write_what_one_core_writes(monkeypatch, n):
+    """The two cores of a pair run the kernel on the same pool, each its half of the rows (all rows on core 0 when the count
+    is odd). Run the program once per core on one pool: every row lands once, whichever core goes first."""
+    import ergo_neuron.kernels.kv_write as KW
+
+    slots = [(1 + i % (PAGES - 1)) * BLOCK + (i // (PAGES - 1)) * 2 + (i % 2) for i in range(n)]
+    pool, rows = _case(slots, n)
+    want = _run(pool, rows, slots)
+    assert not torch.equal(want, pool)
+    monkeypatch.setattr(KW.nl, "num_programs", lambda axes=0: 2)
+    for order in ((0, 1), (1, 0)):
+        k = pool
+        for core in order:
+            monkeypatch.setattr(KW.nl, "program_id", lambda axis=0, core=core: core)
+            k = _run(k, rows, slots)
+        assert torch.equal(k, want)

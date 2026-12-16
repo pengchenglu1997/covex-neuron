@@ -125,6 +125,9 @@ _FP8_DECODE_LANE_SCATTER = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCAT
 # On a device the decode K write of a packed FP8 global layer is a kernel
 # (kernels/kv_write.py), not torch ops: the torch write made the compiler copy the K pool twice per step. 0 = torch write.
 _KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "1"
+# The kernel computes slot numbers on the chip, exact below 2^24 (the limit of ``decode_exact.why_not`` too); a larger pool
+# keeps the torch write, whose graphs hold pool-sized copies.
+_KV_WRITE_MAX_SLOTS = 1 << 24
 
 
 def _diag_skip_kv_write(environ=os.environ) -> bool:
@@ -984,6 +987,7 @@ class ErgoAttention(nn.Module):
             and nkh == 1
             and self.k_cache.dtype in _FP8_DTYPES
             and self.k_cache.dim() == 5
+            and self.k_cache.shape[0] * self.k_cache.shape[2] * 2 < _KV_WRITE_MAX_SLOTS
             and can_run_kernel(k_flat)
         )
 
