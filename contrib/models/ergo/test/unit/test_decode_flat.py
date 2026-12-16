@@ -119,8 +119,10 @@ def test_flat_output_equals_old_output(per_thread_groups, monkeypatch, priors):
     for rank in range(W):
         assert torch.isfinite(flat[rank][0].float()).all()
         torch.testing.assert_close(flat[rank][0].float(), old[rank][0].float(), atol=2e-2, rtol=2e-2)
-        assert torch.equal(flat[rank][2].k_cache, old[rank][2].k_cache)  # the token is written to the same slots
-        assert torch.equal(flat[rank][2].v_cache, old[rank][2].v_cache)
+        # The token is written to the same slots. Block 0 is the null block: every row a rank does not own goes to its
+        # first slot, several rows at once, so which one stays there changes from run to run. Nothing reads it.
+        assert torch.equal(flat[rank][2].k_cache[1:], old[rank][2].k_cache[1:])
+        assert torch.equal(flat[rank][2].v_cache[1:], old[rank][2].v_cache[1:])
 
 
 def test_off_by_default_keeps_the_old_call(per_thread_groups):
