@@ -60,7 +60,7 @@ ROWS = [int(v) for v in os.environ.get("DX_BIRSIM_ROWS", "1,8,32").split(",")]
 LENS = [0, 1, 600, 33, 4096, 129, 2049, -1, 512, 7, 1500, 3000]  # cycled over the rows; -1 is a padded row
 
 
-def _compiled(case, n_prg=2):
+def _compiled(case, n_prg=2, as_bytes=False):
     kidx, trips = DE.work_list(
         torch.from_numpy(np.concatenate([case.table, np.zeros((len(case.lens), WIDTH - case.table.shape[1]), np.int32)], 1)),
         torch.tensor(case.lens), case.block, case.packed, n_prg,
@@ -68,8 +68,9 @@ def _compiled(case, n_prg=2):
     b = len(case.lens)
     lens = np.broadcast_to(np.array(case.lens, np.float32)[None], (H, b)).copy()
     out = StandaloneKernel(func=decode_exact_kernel.func, target="trn2", _enable_simulation=True, lnc=2)(
-        qT=np.ascontiguousarray(case.q.transpose(0, 2, 1)), K=case.k_in, V=case.vp, kidx=kidx.numpy(), lens=lens,
-        trips=trips.numpy(), packed=case.packed,
+        qT=np.ascontiguousarray(case.q.transpose(0, 2, 1)),
+        K=case.k_in.view(np.uint8) if as_bytes else case.k_in, V=case.vp.view(np.uint8) if as_bytes else case.vp,
+        kidx=kidx.numpy(), lens=lens, trips=trips.numpy(), packed=case.packed,
     )
     out = out[0] if isinstance(out, (tuple, list)) else out
     return torch.from_numpy(np.asarray(out, np.float32).copy())
@@ -104,3 +105,12 @@ def test_a_dropped_item_is_caught_on_the_compiled_path_too():
     lied_out = _compiled(lied)
     with pytest.raises(AssertionError):
         _check(case, lied_out)
+
+
+@pytest.mark.parametrize("kv", ["fp8", "fp8_packed"])
+def test_pools_bound_as_uint8_compile_and_match_dense_attention(kv):
+    """The pools as the graph binds an FP8 cache (uint8): the kernel views the bytes as FP8 after the load."""
+    rows = 8
+    lens = [LENS[i % len(LENS)] for i in range(rows)]
+    case = Case(lens, kv=kv, seed=rows)
+    _check(case, _compiled(case, as_bytes=True))

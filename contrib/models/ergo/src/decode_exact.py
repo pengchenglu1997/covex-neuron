@@ -32,12 +32,28 @@ MAX_ROWS = 32  # rows of one kernel call: the kernel runs one loop per row, so a
 _PAGE_SLOTS = (16, 32, 64, 128)  # page sizes whose pages tile a 128-row sub-tile
 
 
+def why_not(block_size: int, head_dim: int, heads: int, table_width: int, packed: bool, num_pages: int):
+    """The reason the kernel does not take this layer's cache, or None when it does: a page size that divides a sub-tile
+    and a 512-slot item, head dimension 128, at most 128 gathered heads, and pool row numbers that fit float32 exactly."""
+    if block_size not in _PAGE_SLOTS or (packed and block_size % 2):
+        return f"page size {block_size} (needs one of {_PAGE_SLOTS}, even when packed)"
+    if head_dim != P:
+        return f"head dimension {head_dim} (needs {P})"
+    if not 1 <= heads <= P:
+        return f"{heads} gathered query heads (needs 1 to {P})"
+    if table_width < 1:
+        return "an empty block table"
+    if num_pages * block_size >= (1 << 24):
+        return (
+            f"a pool of {num_pages} pages x {block_size} slots = {num_pages * block_size} rows (pool row numbers must be "
+            f"below 2^24 = {1 << 24} to be exact in float32)"
+        )
+    return None
+
+
 def eligible(block_size: int, head_dim: int, heads: int, table_width: int, packed: bool, num_pages: int) -> bool:
-    """Whether the kernel takes this layer's cache: a page size that divides a sub-tile and a 512-slot item, head
-    dimension 128, at most 128 gathered heads, and pool row numbers that fit float32 exactly."""
-    if block_size not in _PAGE_SLOTS or (packed and block_size % 2) or head_dim != P or not 1 <= heads <= P:
-        return False
-    return table_width >= 1 and num_pages * block_size < (1 << 24)
+    """Whether the kernel takes this layer's cache (see ``why_not``)."""
+    return why_not(block_size, head_dim, heads, table_width, packed, num_pages) is None
 
 
 def work_list(table: torch.Tensor, filled: torch.Tensor, block_size: int, packed: bool, n_prg: int):
@@ -73,11 +89,15 @@ def work_list(table: torch.Tensor, filled: torch.Tensor, block_size: int, packed
     return kidx, trips.to(torch.int32).contiguous()
 
 
-def partial_torch(qs, k_cache, v_cache, table, filled, block_size: int, packed: bool):
+def partial_torch(qs, k_cache, v_cache, table, filled, block_size: int, packed: bool, f8=None):
     """The kernel's contract in torch: ``qs`` ``[B, H, D]`` (scaled), pools, ``table`` ``[B, T]``, ``filled`` ``[B]``
     -> ``(o [B, H, D] fp32 unnormalised, m [B, H], l [B, H])`` over each row's first ``filled`` local slots.
 
-    A row with no keys returns ``o = 0``, ``m = -1e4``, ``l = 0``."""
+    A pool bound as uint8 is read as ``f8`` (the FP8 dtype of the cache). A row with no keys returns ``o = 0``,
+    ``m = -1e4``, ``l = 0``."""
+    if f8 is not None:
+        k_cache = k_cache.view(f8) if k_cache.dtype == torch.uint8 else k_cache
+        v_cache = v_cache.view(f8) if v_cache.dtype == torch.uint8 else v_cache
     b, t = table.shape
     d = qs.shape[-1]
     ids = table.reshape(-1).to(torch.int64).clamp(min=0)
@@ -137,14 +157,18 @@ def partial_kernel(qs, k_cache, v_cache, table, filled, block_size: int, packed:
     return tuple(torch.cat(x, dim=0) for x in zip(*outs))
 
 
-def partial_attention(qs, k_cache, v_cache, table, filled, block_size: int, packed: bool, cache=None):
-    """This rank's partial over each row's prior slots: the kernel on a device, torch elsewhere."""
+def partial_attention(qs, k_cache, v_cache, table, filled, block_size: int, packed: bool, cache=None, f8=None):
+    """This rank's partial over each row's prior slots: the kernel on a device, torch elsewhere.
+
+    The pools may be bound as uint8 (an FP8 cache carrier): the kernel takes them as they are and reads the bytes as FP8
+    inside, after the load, so the graph holds no pool-sized view of the input; ``f8`` is the FP8 dtype the torch
+    path views them as."""
     from vllm_neuron.utils.neuron_utils import can_run_kernel
 
     num_pages = k_cache.shape[0]
     if can_run_kernel(qs) and eligible(block_size, qs.shape[-1], qs.shape[1], table.shape[1], packed, num_pages):
         return partial_kernel(qs, k_cache, v_cache, table, filled, block_size, packed, cache)
-    return partial_torch(qs, k_cache, v_cache, table, filled, block_size, packed)
+    return partial_torch(qs, k_cache, v_cache, table, filled, block_size, packed, f8)
 
 
 def add_new_token(o, m, l, score, v_new, owner):

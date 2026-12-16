@@ -122,6 +122,9 @@ _WRITE_INDEX_KEY = "_ergo_decode_write_index"  # per-step, per-KV-cache-group ca
 # write of a packed cache is one scatter of the new bytes into their lanes, with no gather of
 # the stored slot and no merge. Needs the one-pass switch on (decode rows of distinct requests).
 _FP8_DECODE_LANE_SCATTER = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER", "0") == "1"
+# On a device the decode K write of a packed FP8 global layer is a kernel
+# (kernels/kv_write.py), not torch ops: the torch write made the compiler copy the K pool twice per step. 0 = torch write.
+_KV_WRITE_KERNEL = os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "1"
 
 
 def _diag_skip_kv_write(environ=os.environ) -> bool:
@@ -299,6 +302,14 @@ def _write_packed_k_bytes_one_pass(k_bytes, k_rows, blocks, heads, positions):
     odd = positions % 2 == 1
     index = (torch.where(live, blocks, zeros), heads, torch.where(live, positions // 2, zeros))
     take = torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1)  # [n, 1, 2]
+    _merge_packed_k_slots(k_bytes, index, take, k_rows)
+
+
+def _merge_packed_k_slots(k_bytes, index, take, k_rows):
+    """Gather the slots ``index`` of the packed K cache, put each live row into its lane, scatter the slots back.
+
+    ``k_bytes`` is [blocks, heads, block // 2, D, 2]; ``take`` [n, 1, 2] says which lane a row takes (neither for a dead
+    row)."""
     pairs = k_rows.unsqueeze(-1).expand(-1, -1, 2)  # [n, D, 2]
     k_bytes.index_put_(index, torch.where(take, pairs, k_bytes[index]).contiguous())
 
@@ -363,9 +374,7 @@ def _decode_write_index(slot_mapping, block_size, num_blocks, nkh, device):
 
 def _write_packed_k_bytes_one_pass_hoisted(k_bytes, k_rows, pre):
     """``_write_packed_k_bytes_one_pass`` with the indices of ``_decode_write_index`` already built."""
-    index = pre["kidx"]
-    pairs = k_rows.unsqueeze(-1).expand(-1, -1, 2)  # [n, D, 2]
-    k_bytes.index_put_(index, torch.where(pre["take"], pairs, k_bytes[index]).contiguous())
+    _merge_packed_k_slots(k_bytes, pre["kidx"], pre["take"], k_rows)
 
 
 def _widen_block_table_for_packed_fp8(block_table, block_size, q_heads, s_active):
@@ -945,7 +954,9 @@ class ErgoAttention(nn.Module):
             # A plain FP8 cache (FP8-only buffer, or VLLM_NEURON_FP8_KV_CARRIER=separate_fp8).
             # The one-pass write only gathers, selects and scatters, so it works on FP8
             # elements as on bytes.
-            if one_row_per_slot and _FP8_DECODE_ONE_PASS and _FP8_DECODE_LANE_SCATTER:
+            if one_row_per_slot and self._k_write_by_kernel(k_flat, nkh):
+                self._write_packed_k_kernel(k_flat, slot_mapping, block_size)
+            elif one_row_per_slot and _FP8_DECODE_ONE_PASS and _FP8_DECODE_LANE_SCATTER:
                 _write_packed_k_bytes_lane_scatter(
                     self.k_cache, k_flat.to(self.k_cache.dtype), *index, pre=write_index
                 )
@@ -959,6 +970,38 @@ class ErgoAttention(nn.Module):
                 _write_packed_k(self.k_cache, k_flat.to(self.k_cache.dtype), *index)
         else:
             self.k_cache.index_put_(index, k_flat.to(self.k_cache.dtype))
+
+    def _k_write_by_kernel(self, k_flat, nkh: int) -> bool:
+        """Whether the decode K write of this layer is ``kernels/kv_write.py`` (a device, one KV head, a plain FP8 pool).
+
+        Written as torch ops the packed K write made the device compiler lay the K pool out again twice around the
+        scatter; the kernel writes the pool as it is bound."""
+        from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+        return (
+            _KV_WRITE_KERNEL
+            and getattr(self, "sliding_window", None) is None
+            and nkh == 1
+            and self.k_cache.dtype in _FP8_DTYPES
+            and self.k_cache.dim() == 5
+            and can_run_kernel(k_flat)
+        )
+
+    def _write_packed_k_kernel(self, k_flat, slot_mapping, block_size: int):
+        """Write the K rows (one per request) into their lanes of the packed pool, in place, through the kernel."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        from .kernels.kv_write import kv_write_packed_k_kernel
+
+        pool = self.k_cache
+        num_blocks = pool.shape[0]
+        blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
+        slot = torch.where(blocks > 0, blocks.to(torch.int32) * block_size + pos.to(torch.int32), -1)
+        rows = k_flat.to(pool.dtype).view(torch.uint8)
+        wrap_nki(kv_write_packed_k_kernel)[get_logical_nc_config()](
+            K=pool, k_new=rows, slot=slot.reshape(-1, 1).to(torch.int32)
+        )
 
     def _write_kv_carrier(self, k_flat, v_flat, index, one_row_per_slot: bool = False, write_index=None):
         """Write into a carrier-bound FP8 cache (uint8 or BF16) at the carrier level.
@@ -1362,25 +1405,24 @@ class ErgoAttention(nn.Module):
         view = getattr(self, "_kv_view", None)
         fp8_kv = (view[0] if view is not None else self.k_cache.dtype) in _FP8_DTYPES
         # One KV head per core: drop the head dim (packed K is one dim higher).
-        k_cache, v_cache = self.k_cache, self.v_cache  # one bitcast each for a carrier layer
-        if k_cache.dim() == (5 if self.fp8_packed else 4):
-            k_cache = k_cache.squeeze(1)
-        if v_cache.dim() == 4:
-            v_cache = v_cache.squeeze(1)
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
         if exact:
-            # VLLM_NEURON_ERGO_DECODE_EXACT: our own attention over the rows' own pages (decode_exact.py)
-            out, k_rows, v_rows = self._decode_exact_out(
-                hidden_states.to(self.dtype).view(B, hidden), block_table, pos_k, owner_k, k_cache, v_cache, fp8_kv,
-                block_size, attn_metadata,
+            # VLLM_NEURON_ERGO_DECODE_EXACT: our own attention over the rows' own pages (decode_exact.py). The new
+            # rows are written before the kernel reads the pool (see _decode_exact_out).
+            write = None if verify else (
+                lambda k_rows, v_rows: self._decode_write(k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
             )
-            if not verify:
-                self._decode_write(k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
+            out = self._decode_exact_out(
+                hidden_states.to(self.dtype).view(B, hidden), block_table, pos_k, owner_k, fp8_kv, block_size,
+                attn_metadata, write,
+            )
             if self.world_size > 1:
                 out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
             return out
 
+        # One KV head per core: drop the head dim (packed K is one dim higher).
+        k_cache, v_cache = self._squeezed_pools(False)
         x3 = hidden_states.to(self.dtype).view(B, S, hidden)
         table = block_table.to(torch.int32)
         if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was
@@ -1416,6 +1458,26 @@ class ErgoAttention(nn.Module):
             out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
         return out
 
+    def _decode_pools(self, exact: bool):
+        """The K and V pools a decode step hands to its attention kernel.
+
+        Our own kernel (``exact``) takes a uint8 carrier as it is bound and treats the bytes as FP8 only inside, after the
+        load into on-chip memory. An FP8 view of the graph input here would be materialised by the device compiler as a
+        copy of the whole pool (K and V: 3.6 GiB per global layer at 464,359 pages), because the same graph writes the pool
+        after the read. The library kernel is still given the FP8 view it requires."""
+        if exact and getattr(self, "_kv_view", None) is not None and self._k_store.dtype == torch.uint8:
+            return self._k_store, self._v_store
+        return self.k_cache, self.v_cache  # one bitcast each for a carrier layer
+
+    def _squeezed_pools(self, exact: bool):
+        """``_decode_pools`` without the head dimension: one KV head per core (packed K is one dim higher)."""
+        k_cache, v_cache = self._decode_pools(exact)
+        if k_cache.dim() == (5 if self.fp8_packed else 4):
+            k_cache = k_cache.squeeze(1)
+        if v_cache.dim() == 4:
+            v_cache = v_cache.squeeze(1)
+        return k_cache, v_cache
+
     def _decode_exact_applies(self, block_size: int, block_table) -> bool:
         """Whether this global layer's flat decode step takes our own kernel (VLLM_NEURON_ERGO_DECODE_EXACT); else the
         library path stays. One KV head per core, a global layer, and a cache the kernel's page layout fits."""
@@ -1429,10 +1491,16 @@ class ErgoAttention(nn.Module):
         )
 
     def _decode_exact_out(
-        self, x, block_table, local_filled, owner, k_cache, v_cache, fp8_kv, block_size, attn_metadata
+        self, x, block_table, local_filled, owner, fp8_kv, block_size, attn_metadata, write=None
     ):
-        """Attention block of one flat decode step on our kernel: returns (output ``[B, hidden]`` before the TP
-        reduction, K rows, V rows for the cache write). See decode_exact.py for the steps."""
+        """Attention block of one flat decode step on our kernel: returns the output ``[B, hidden]`` before the TP
+        reduction. See decode_exact.py for the steps.
+
+        ``write(k_rows, v_rows)`` stores the step's new token in the cache. It runs BEFORE the kernel reads the pool, and
+        the kernel reads the pool as the write left it. The result is the same: the kernel masks every slot at or past a
+        row's fill, and the new token's slot is at the fill. In the traced graph the read then follows the write on the
+        same buffer (the order every layer of a BF16 pool already has, one layer reading the previous layer's write);
+        a read of the bound input followed by a write to it made the device compiler copy the whole FP8 pool."""
         from vllm_neuron.functional.attention.attention_decode import _torch_rms_norm_heads
 
         B, D, hpr = x.shape[0], self.head_dim, self.num_heads_per_rank
@@ -1440,6 +1508,7 @@ class ErgoAttention(nn.Module):
         q = _torch_rms_norm_heads(q.reshape(B, hpr, D), self.eps, self.q_norm_weight)
         k = _torch_rms_norm_heads(k.reshape(B, D), self.eps, self.k_norm_weight)
         v = v.reshape(B, D)
+        f8 = None
         if fp8_kv:
             view = getattr(self, "_kv_view", None)
             f8 = view[0] if view is not None else self.k_cache.dtype
@@ -1448,6 +1517,9 @@ class ErgoAttention(nn.Module):
             k_new, v_new = k_rows.to(f8).to(self.dtype), v_rows.to(f8).to(self.dtype)  # what the cache will hold
         else:
             k_rows, v_rows, k_new, v_new = k, v, k, v
+        if write is not None:
+            write(k_rows, v_rows)
+        k_cache, v_cache = self._squeezed_pools(True)  # after the write: its result is what the kernel reads
         qs = (q.float() * (self.scaling / self.k_scale_float)).to(self.dtype)
         qg = self.dcp_group.all_gather(qs.contiguous(), dim=1) if self.dcp_size > 1 else qs  # [B, Hg, D]
         # the work list depends on the table and the fills only: the layers of a step share one
@@ -1456,13 +1528,13 @@ class ErgoAttention(nn.Module):
             held = attn_metadata[_DCP_EXACT_KEY] = (block_table, local_filled, {})
         o, m, l = _decode_exact.partial_attention(
             qg, k_cache, v_cache, block_table.to(torch.int32), local_filled.reshape(-1), block_size, self.fp8_packed,
-            held[2],
+            held[2], f8 if fp8_kv else None,
         )
         score = torch.einsum("bhd,bd->bh", qg.float(), k_new.float())
         o, m, l = _decode_exact.add_new_token(o, m, l, score, v_new, owner.reshape(-1))
         attn = _decode_exact.merge_group(o, m, l, self.dcp_group, self.dcp_size).reshape(B, -1)
         w_out = self.o_proj_weight / self.v_scale_float
-        return (attn @ w_out).to(self.dtype), k_rows, v_rows
+        return (attn @ w_out).to(self.dtype)
 
     def _attention_decode_call(
         self, x, cos_k, sin_k, block_table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv,
@@ -1920,6 +1992,36 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             # The runner allocates K one dim higher (swizzled pairs) when
             # neuron_config fp8_packed_kv is set with an FP8 KV cache.
             attn.fp8_packed = attn.k_cache.dim() == attn.v_cache.dim() + 1
+        self._log_decode_exact_layers()
+
+    def _log_decode_exact_layers(self) -> None:
+        """One line at set-up: for how many global layers our own decode kernel applies (VLLM_NEURON_ERGO_DECODE_EXACT).
+        A warning with the reason when the switch is on and a layer falls back to the library kernel."""
+        if not decode_exact():
+            return
+        glob = [(i, l.self_attn) for i, l in enumerate(self.model.layers) if l.self_attn.sliding_window is None]
+        reasons: dict[str, list[int]] = {}
+        for i, a in glob:
+            if a.num_kv_heads_per_rank != 1:
+                why = f"{a.num_kv_heads_per_rank} KV heads per rank (needs 1)"
+            else:
+                why = _decode_exact.why_not(
+                    a._v_store.shape[-2], a.head_dim, a.num_heads_per_rank * a.dcp_size, 1, a.fp8_packed,
+                    a._v_store.shape[0],
+                )
+            if why is not None:
+                reasons.setdefault(why, []).append(i)
+        fallback = sum(len(v) for v in reasons.values())
+        msg = "Ergo decode kernel (VLLM_NEURON_ERGO_DECODE_EXACT): our own kernel applies to %d of %d global layers" % (
+            len(glob) - fallback, len(glob),
+        )
+        if fallback:
+            logger.warning(
+                "%s; %d fall back to the library kernel: %s", msg, fallback,
+                "; ".join(f"layers {v}: {k}" for k, v in reasons.items()),
+            )
+        else:
+            logger.info(msg)
 
     # -- weights --------------------------------------------------------------
 
@@ -2003,7 +2105,10 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
 
     def load_weights_lite(self, checkpoint_path: str, device: torch.device, cache_dir: str | None) -> None:
         self.model.rotary_emb.materialize()
-        self._load_kv_cache_scales(device)
+        # CPU compile moves the model to meta afterwards, but the KV scales are plain attributes, not buffers: built on
+        # the CPU they meet meta K/V rows in _write_kv ("Tensor device mismatch"). Build them on meta there.
+        from vllm_neuron import envs as _neuron_envs
+        self._load_kv_cache_scales(torch.device("meta") if _neuron_envs.VLLM_NEURON_CPU_COMPILE else device)
 
     def _load_kv_cache_scales(self, device):
         from vllm.config import get_current_vllm_config

@@ -85,14 +85,16 @@ class Case:
     def work(self, n_prg=2):
         return DE.work_list(torch.from_numpy(self.table), torch.tensor(self.lens), self.block, self.packed, n_prg)
 
-    def simulate(self, n_prg=2, kidx=None, trips=None):
+    def simulate(self, n_prg=2, kidx=None, trips=None, as_bytes=False):
+        """as_bytes: the pools go in as uint8, the dtype an FP8 cache is bound with in the graph."""
         k0, t0 = self.work(n_prg)
         kidx = k0 if kidx is None else kidx
         trips = t0 if trips is None else trips
         b = len(self.lens)
         lens = np.broadcast_to(np.array(self.lens, np.float32)[None], (H, b)).copy()
+        k_in, vp = (self.k_in.view(np.uint8), self.vp.view(np.uint8)) if as_bytes else (self.k_in, self.vp)
         out = nki.simulate(decode_exact_kernel)(
-            qT=np.ascontiguousarray(self.q.transpose(0, 2, 1)), K=self.k_in, V=self.vp, kidx=kidx.numpy(), lens=lens,
+            qT=np.ascontiguousarray(self.q.transpose(0, 2, 1)), K=k_in, V=vp, kidx=kidx.numpy(), lens=lens,
             trips=trips.numpy(), packed=self.packed,
         )
         return torch.from_numpy(np.asarray(out, np.float32).copy())  # [n_prg, B, H, D + 2]
@@ -166,6 +168,18 @@ def test_empty_prior_and_padded_rows(kv):
 def test_other_page_sizes(block):
     case = Case([5, 130, 700, 1500], block=block)
     check(case, case.simulate())
+
+
+@pytest.mark.parametrize("kv", ["fp8", "fp8_packed"])
+def test_pools_bound_as_uint8_give_the_same_result(kv):
+    """The kernel takes an FP8 cache as the bytes the graph input holds (uint8) and views them as FP8 after the load: the
+    graph then has no FP8 view of the pool, which the device compiler would copy. The bytes are the same, so the result is
+    bit for bit the one with FP8 pools."""
+    case = Case([0, 1, 33, 520, 1100, 4096, -1], kv, seed=5)
+    want = case.simulate()
+    got = case.simulate(as_bytes=True)
+    assert torch.equal(got, want)
+    check(case, got)
 
 
 def test_work_list_for_one_program():

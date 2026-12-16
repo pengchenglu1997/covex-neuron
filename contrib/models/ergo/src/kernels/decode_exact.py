@@ -54,7 +54,10 @@ def item_layout(block_size: int, packed: bool) -> dict:
 
 
 def _kv(x):
-    """FP8 pools are read as Trainium's float8_e4m3 (bytes of float8_e4m3fn below 240); BF16 as they are."""
+    """FP8 pools are read as Trainium's float8_e4m3 (bytes of float8_e4m3fn below 240); BF16 as they are.
+
+    A pool bound as uint8 (the bytes of an FP8 cache) is taken as it is and viewed here, on the kernel's own tensor handle:
+    a view of the graph input in torch would make the compiler copy the whole pool."""
     if x.dtype == nl.bfloat16 or x.dtype == nl.float8_e4m3:
         return x
     return x.view(nl.float8_e4m3)
