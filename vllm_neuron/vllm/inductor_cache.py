@@ -263,6 +263,8 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_DECODE_FLAT",
         "VLLM_NEURON_ERGO_DECODE_EXACT",
         "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT",
+        # the last built layer stops after its attention block: another last layer in the trace
+        "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY",
     ):
         # on/off switches of the Ergo graph: listed only while on
         if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
@@ -278,6 +280,8 @@ def _model_graph_switches() -> dict[str, str]:
         "VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX",
         "VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER",
         "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW",
+        # timing experiment: the K and V cache writes of the global layers are left out of the decode graph
+        "VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE",
     ):
         # off by default and read as "1" only: without them here, a restart of the same build with one of them
         # changed restores the package of the other graph, and the switch does nothing
@@ -292,6 +296,23 @@ def _model_graph_switches() -> dict[str, str]:
     ):
         if os.environ.get(name, "1") != "1":  # on by default
             switches[name] = "0"
+    for name, default in (
+        # the stored format of the routed expert weights: another parameter dtype
+        ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),
+        # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
+        ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
+    ):
+        value = os.environ.get(name, "").strip().lower()
+        if value not in ("", default):
+            switches[name] = value
+    # a truncated model (bring-up and the layer trace): fewer layers in the trace, and the config hash cannot see it
+    num_layers = os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip()
+    if num_layers:
+        switches["VLLM_NEURON_ERGO_NUM_LAYERS"] = num_layers
+    # another neuronx-cc -O level for the plain decode graphs: another compiled artifact of the same trace
+    decode_opt = os.environ.get("VLLM_NEURON_DECODE_OPT_LEVEL", "").strip()
+    if decode_opt:
+        switches["VLLM_NEURON_DECODE_OPT_LEVEL"] = decode_opt
     seg_max = os.environ.get("VLLM_NEURON_CP_SEG_MAX", "0").strip()
     if seg_max not in ("", "0"):  # the segment of the context-parallel prefill attention: another graph
         switches["VLLM_NEURON_CP_SEG_MAX"] = seg_max
