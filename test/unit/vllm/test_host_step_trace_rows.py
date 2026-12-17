@@ -177,7 +177,7 @@ def test_ctx_max_is_over_scheduled_requests(tmp_path):
 
 
 def test_round_slots_constant_matches_the_model_file():
-    src = open(os.path.join(WORKTREE, "contrib/models/ergo/src/model.py"), encoding="utf-8").read()
+    src = open(os.path.join(WORKTREE, "contrib/models/ergo/src/attention.py"), encoding="utf-8").read()
     m = re.search(r"^_FLASH_ROUND_SLOTS = (\d+) \* (\d+)$", src, re.M)
     assert m and NEW.FLASH_ROUND_SLOTS == int(m.group(1)) * int(m.group(2)) == 16384
 

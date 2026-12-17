@@ -25,7 +25,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-import ergo_neuron.model as M
+import ergo_neuron.attention as M
 import vllm_neuron.functional as NF
 from ergo_neuron.model import ErgoAttention
 from vllm_neuron.functional.attention.attention_segmented_cte import _decode_packed_to_unpacked

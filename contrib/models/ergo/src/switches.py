@@ -77,25 +77,25 @@ SWITCHES: dict[str, Switch] = {
     _E + "DECODE_EXACT": _graph("0", "1", "config.py"),
     _E + "PREFILL_GLOBAL_FLAT": _graph("0", "1", "config.py"),
     _E + "EMBED_DTYPE": _graph("fp32", "bf16", "config.py"),
-    # --- Ergo graph switches, off by default, read as "1" (model.py / moe.py) ---
-    _E + "FP8_PREFILL_GATHER": _graph("0", "1", "model.py"),
+    # --- Ergo graph switches, off by default, read as "1" (model.py / attention.py / moe.py) ---
+    _E + "FP8_PREFILL_GATHER": _graph("0", "1", "attention.py"),
     _E + "PREFILL_SPLIT_REDUCE": _graph("0", "1", "model.py"),
-    _E + "PREFILL_QKV_PE_TRANSPOSE": _graph("0", "1", "model.py"),
-    _E + "OPROJ_FP32_OUT": _graph("0", "1", "model.py"),
+    _E + "PREFILL_QKV_PE_TRANSPOSE": _graph("0", "1", "attention.py"),
+    _E + "OPROJ_FP32_OUT": _graph("0", "1", "attention.py"),
     _E + "MOE_COMPACT": _graph("0", "1", "moe.py"),
     _E + "MOE_ROWS_KERNEL": _graph("0", "1", "moe.py"),
     _E + "MOE_REFERENCE": _graph("0", "1", "moe.py"),
-    _E + "FP8_DECODE_HOIST_INDEX": _graph("0", "1", "model.py", FP8_WRITE),
-    _E + "FP8_DECODE_LANE_SCATTER": _graph("0", "1", "model.py", FP8_WRITE),
-    _E + "FP8_DECODE_CLAMP_NARROW": _graph("0", "1", "model.py", FP8_WRITE),
+    _E + "FP8_DECODE_HOIST_INDEX": _graph("0", "1", "attention.py", FP8_WRITE),
+    _E + "FP8_DECODE_LANE_SCATTER": _graph("0", "1", "attention.py", FP8_WRITE),
+    _E + "FP8_DECODE_CLAMP_NARROW": _graph("0", "1", "attention.py", FP8_WRITE),
     # --- Ergo graph switches, on by default ---
-    _E + "KV_WRITE_KERNEL": _graph("1", "0", "model.py"),
-    _E + "FP8_PREFILL_BF16": _graph("1", "0", "model.py"),
-    _E + "FP8_DECODE_ONE_PASS": _graph("1", "0", "model.py", FP8_WRITE),
-    _E + "FP8_DECODE_CLAMP": _graph("1", "0", "model.py", FP8_WRITE),
+    _E + "KV_WRITE_KERNEL": _graph("1", "0", "attention.py"),
+    _E + "FP8_PREFILL_BF16": _graph("1", "0", "attention.py"),
+    _E + "FP8_DECODE_ONE_PASS": _graph("1", "0", "attention.py", FP8_WRITE),
+    _E + "FP8_DECODE_CLAMP": _graph("1", "0", "attention.py", FP8_WRITE),
     # --- Ergo graph switches with a value list ---
     _E + "FP32_REDUCE": _graph("all", "off", "reduce.py"),
-    _E + "VERIFY_ATTN": _graph("rows", "block", "model.py"),
+    _E + "VERIFY_ATTN": _graph("rows", "block", "attention.py"),
     _E + "EXPERT_FP8": _graph(
         "e5m2", "e4m3", "mxfp4.py",
         evidence="moe.py:189 takes the dtype of the routed expert weights from expert_fp8_format(): a "
@@ -112,15 +112,15 @@ SWITCHES: dict[str, Switch] = {
         evidence="model.py ErgoModel.__init__ sets layers[-1].attn_only: the traced last layer has no MLP.",
     ),
     _E + "DIAG_SKIP_KV_WRITE": _graph(
-        "0", "1", "model.py", FP8_WRITE,
-        evidence="model.py:934 branches on _DIAG_SKIP_KV_WRITE inside the attention forward, so the K and V "
+        "0", "1", "attention.py", FP8_WRITE,
+        evidence="attention.py ErgoAttention branches on _DIAG_SKIP_KV_WRITE inside the attention forward, so the K and V "
         "write ops of every global layer are absent from the traced graph; a restored package of the "
         "normal graph would give a timing that skips nothing.",
     ),
     # --- Ergo diagnostics and host-only ---
     _E + "DIAG_ALLOW_WRONG_OUTPUT": Switch(
-        "0", "diag", FP8_WRITE, read_in="model.py",
-        evidence="Only the permission DIAG_SKIP_KV_WRITE needs (model.py _diag_skip_kv_write): alone it "
+        "0", "diag", FP8_WRITE, read_in="attention.py",
+        evidence="Only the permission DIAG_SKIP_KV_WRITE needs (attention.py _diag_skip_kv_write): alone it "
         "changes nothing; with it the graph change is keyed through DIAG_SKIP_KV_WRITE.",
     ),
     _E + "SHARD_CACHE": Switch(
@@ -144,7 +144,7 @@ SWITCHES: dict[str, Switch] = {
     _P + "FP8_KV_CARRIER": _graph(
         "uint8", "bf16", "vllm_neuron/vllm/worker/neuron_model_runner.py",
         evidence="neuron_model_runner._fp8_kv_carrier() chooses the dtype and the bitcast of the FP8 layers' "
-        "KV graph inputs (uint8, bf16, separate, separate_fp8); model.py:987 branches on the bound dtype.",
+        "KV graph inputs (uint8, bf16, separate, separate_fp8); attention.py ErgoAttention branches on the bound dtype.",
     ),
     # --- read outside src, listed in the compile-cache key function ---
     _P + "CP_SEG_MAX": _graph("0", "1024", "vllm_neuron/functional/attention/attention_segmented_cte.py"),

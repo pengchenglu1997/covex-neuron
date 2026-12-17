@@ -67,7 +67,7 @@ _SPANS = {
 }
 
 
-# Slots of one flash round of the decode kernel: contrib/models/ergo/src/model.py ``_FLASH_ROUND_SLOTS`` (the unit
+# Slots of one flash round of the decode kernel: contrib/models/ergo/src/attention.py ``_FLASH_ROUND_SLOTS`` (the unit
 # test reads that file and fails when the two differ). Not imported: the model file needs the device stack.
 FLASH_ROUND_SLOTS = 2 * 8192
 

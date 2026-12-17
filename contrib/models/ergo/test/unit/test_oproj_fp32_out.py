@@ -20,7 +20,7 @@ os.environ.setdefault("VLLM_NEURON_CPU_MODE", "1")
 import pytest
 import torch
 
-import ergo_neuron.model as M
+import ergo_neuron.attention as M
 import ergo_neuron.reduce as R
 import vllm_neuron.functional as NF
 

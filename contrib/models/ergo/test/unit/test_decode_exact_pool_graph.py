@@ -121,7 +121,7 @@ def test_the_check_sees_the_view_of_the_library_read(packed):
 def test_the_decode_k_write_of_a_plain_fp8_layer_is_the_kernel_on_a_device(monkeypatch):
     """On a device the packed K write is ``kv_write``: the pool as bound, the byte rows, the slot (-1 for a dead row); no
     gather or scatter of the pool in torch. Off a device, or with the switch off, it stays the torch write."""
-    import ergo_neuron.model as M
+    import ergo_neuron.attention as M
     import vllm_neuron.utils.neuron_utils as NU
 
     g = torch.Generator().manual_seed(3)

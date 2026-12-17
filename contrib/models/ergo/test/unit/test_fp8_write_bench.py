@@ -10,7 +10,7 @@ os.environ.setdefault("VLLM_NEURON_CPU_MODE", "1")
 
 import torch
 
-import ergo_neuron.model as M
+import ergo_neuron.attention as M
 
 TOOL = os.path.join(os.path.dirname(__file__), "..", "..", "tools", "fp8_write_bench.py")
 

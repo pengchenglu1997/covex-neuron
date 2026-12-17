@@ -12,6 +12,7 @@ step at a time.
 import threading
 import types
 
+import ergo_neuron.attention as attention_mod
 import ergo_neuron.model as ergo_model
 import numpy as np
 import pytest
@@ -77,6 +78,7 @@ def per_thread_groups(monkeypatch):
     import vllm.distributed.parallel_state as ps
 
     monkeypatch.setattr(ergo_model, "get_tp_group", lambda: _local.group)
+    monkeypatch.setattr(attention_mod, "get_tp_group", lambda: _local.group)
     monkeypatch.setattr(ps, "get_dcp_group", lambda: _local.group)
 
 
@@ -276,7 +278,7 @@ def test_verify_rows_in_kernel_sized_chunks_equal_token_by_token_decode(per_thre
     more rows runs in chunks. Here the limit is 4 or 6 rows, so 4 requests x 8 tokens run as 8 or 6 calls (the last
     one shorter), and the result must still equal token-by-token decode."""
     monkeypatch.setattr(
-        ergo_model, "dcp_row_chunks",
+        attention_mod, "dcp_row_chunks",
         lambda rows, q_heads, s_prior, s_active=1: [limit] * (rows // limit) + ([rows % limit] if rows % limit else []),
     )
     calls = []

@@ -19,6 +19,7 @@ nki = pytest.importorskip("nki")
 
 import ergo_neuron.model as M  # noqa: E402
 from ergo_neuron.kernels.kv_write import kv_write_packed_k_kernel  # noqa: E402
+from vllm_neuron.model.kv_cache import paged_slot_indices  # noqa: E402
 
 D, BLOCK, PAGES = 128, 32, 40
 
@@ -154,7 +155,7 @@ def test_a_verify_step_keeps_both_lanes_of_a_shared_slot(monkeypatch, start):
     pool = (torch.randn(PAGES, 1, BLOCK // 2, D, 2, generator=g) * 4).to(fp8)
     want, got, calls = pool.clone(), pool.clone(), []
     slot_mapping = torch.tensor(slots)
-    blocks, pos = M.paged_slot_indices(slot_mapping, BLOCK, PAGES)
+    blocks, pos = paged_slot_indices(slot_mapping, BLOCK, PAGES)
     M._write_packed_k(want, rows, blocks, torch.zeros_like(blocks), pos)
     monkeypatch.setattr(hop, "wrap_nki", _sim_wrap(calls))
     layer = types.SimpleNamespace(k_cache=got)

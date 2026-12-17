@@ -138,9 +138,9 @@ VARIANTS = {
 
 
 def _load_ergo():
-    """Import the Ergo model as ``ergo_neuron`` (the name the tests use), from the source tree if needed."""
+    """Import ``ergo_neuron.attention`` (the module that holds ErgoAttention and the write switches), from the source tree if needed."""
     try:
-        return importlib.import_module("ergo_neuron.model")
+        return importlib.import_module("ergo_neuron.attention")
     except ImportError:
         pass
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
@@ -150,7 +150,7 @@ def _load_ergo():
     mod = importlib.util.module_from_spec(spec)
     sys.modules["ergo_neuron"] = mod
     spec.loader.exec_module(mod)
-    return importlib.import_module("ergo_neuron.model")
+    return importlib.import_module("ergo_neuron.attention")
 
 
 def block_size_for(preset, kind):
@@ -195,7 +195,7 @@ class _NullCache:
         return None
 
 
-# module-level K writers of ergo_neuron.model; replaced by no-ops for a V-only timing of an FP8 cache
+# module-level K writers of ergo_neuron.attention; replaced by no-ops for a V-only timing of an FP8 cache
 _K_WRITERS = (
     "_write_packed_k",
     "_write_packed_k_words",
@@ -263,7 +263,7 @@ def _sync(device, out):
 
 
 class flags:
-    """Set the module-level switches of ergo_neuron.model for one variant, restore on exit."""
+    """Set the module-level switches of ergo_neuron.attention for one variant, restore on exit."""
 
     def __init__(self, M, spec, part="both"):
         self.M, self.spec, self.part, self.saved = M, spec, part, {}

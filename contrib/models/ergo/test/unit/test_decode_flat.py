@@ -12,6 +12,7 @@ bound, the chunking, the runner switch). The kernel itself, with its loop bound,
 
 import types
 
+import ergo_neuron.attention as attention_mod
 import ergo_neuron.config as C
 import ergo_neuron.model as ergo_model
 import pytest
@@ -169,11 +170,11 @@ def test_loop_bound_is_the_same_on_both_ranks_and_covers_every_row(per_thread_gr
 
 
 def test_large_batch_with_the_bound_runs_in_calls_of_few_rows(per_thread_groups, monkeypatch):
-    """A call with too many query rows gives NaN with the loop bound (kernel finding, see the constant in model.py), so the
+    """A call with too many query rows gives NaN with the loop bound (kernel finding, see the constant in attention.py), so the
     model splits the batch. The limits are lowered here (4 rows x 2 heads gathered at 2 ranks = 8 query rows, limit 6, calls of
     2 rows). The output, and the K / V the step writes, must equal the unsplit old path."""
-    monkeypatch.setattr(ergo_model, "_BOUND_Q_ROWS_LIMIT", 6)
-    monkeypatch.setattr(ergo_model, "_BOUND_CALL_ROWS", 2)
+    monkeypatch.setattr(attention_mod, "_BOUND_Q_ROWS_LIMIT", 6)
+    monkeypatch.setattr(attention_mod, "_BOUND_CALL_ROWS", 2)
     priors = [30, 61, 100, 7]
     case = _case(priors, 1)
     old = _run(case)
@@ -188,8 +189,8 @@ def test_large_batch_with_the_bound_runs_in_calls_of_few_rows(per_thread_groups,
         assert torch.equal(flat[rank][2].k_cache, old[rank][2].k_cache)
         assert torch.equal(flat[rank][2].v_cache, old[rank][2].v_cache)
     # at the real limits the same batch is one call
-    monkeypatch.setattr(ergo_model, "_BOUND_Q_ROWS_LIMIT", 128)
-    monkeypatch.setattr(ergo_model, "_BOUND_CALL_ROWS", 8)
+    monkeypatch.setattr(attention_mod, "_BOUND_Q_ROWS_LIMIT", 128)
+    monkeypatch.setattr(attention_mod, "_BOUND_CALL_ROWS", 8)
     assert len(_run(case, wide_table=wide)[0][1]) == 1
 
 

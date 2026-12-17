@@ -239,7 +239,7 @@ def _run_engine(name, ckpt, draft_dir, k) -> dict:
     from vllm import LLM
     from vllm.config import KVTransferConfig
 
-    import ergo_neuron.model as ergo_model
+    import ergo_neuron.attention as ergo_attention
     import ergo_neuron.moe as ergo_moe
     from vllm_neuron.vllm.patches import split_kv_pool_patch as sp
 
@@ -286,8 +286,8 @@ def _run_engine(name, ckpt, draft_dir, k) -> dict:
     t0 = time.time()
     with e2e._env(env):
         old_ref = ergo_moe._REFERENCE
-        old_flag = ergo_model._FP8_PREFILL_BF16
-        ergo_model._FP8_PREFILL_BF16 = True
+        old_flag = ergo_attention._FP8_PREFILL_BF16
+        ergo_attention._FP8_PREFILL_BF16 = True
         if env.get("VLLM_NEURON_ERGO_MOE_REFERENCE") == "1":
             ergo_moe._REFERENCE = True
         sp.split_kv_cache_configs = counted
@@ -347,7 +347,7 @@ def _run_engine(name, ckpt, draft_dir, k) -> dict:
             sp.split_kv_cache_configs = real_split
             sp.remove_split_kv_pool_patch()
             ergo_moe._REFERENCE = old_ref
-            ergo_model._FP8_PREFILL_BF16 = old_flag
+            ergo_attention._FP8_PREFILL_BF16 = old_flag
     res["_split_calls"] = calls
     res["_seconds"] = time.time() - t0
     return res

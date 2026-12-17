@@ -211,7 +211,7 @@ def _flow(ckpt: str, tag: str, pack: bool, async_sched: bool, drop=()) -> dict:
     from vllm import LLM, SamplingParams
     from vllm.config import KVTransferConfig
 
-    import ergo_neuron.model as ergo_model
+    import ergo_neuron.attention as ergo_attention
     import ergo_neuron.moe as ergo_moe
     from vllm_neuron.vllm.patches import split_kv_pool_patch as sp
 
@@ -266,8 +266,8 @@ def _flow(ckpt: str, tag: str, pack: bool, async_sched: bool, drop=()) -> dict:
     # the engine returns no logprobs with async scheduling: that arm compares tokens only
     params = dict(temperature=0.0, max_tokens=e2e.MAX_TOKENS, ignore_eos=True, logprobs=None if async_sched else e2e.VOCAB)
     with e2e._env(env):
-        old_ref, old_flag = ergo_moe._REFERENCE, ergo_model._FP8_PREFILL_BF16
-        ergo_model._FP8_PREFILL_BF16 = True
+        old_ref, old_flag = ergo_moe._REFERENCE, ergo_attention._FP8_PREFILL_BF16
+        ergo_attention._FP8_PREFILL_BF16 = True
         if env.get("VLLM_NEURON_ERGO_MOE_REFERENCE") == "1":
             ergo_moe._REFERENCE = True
         sp.split_kv_cache_configs = counted
@@ -324,7 +324,7 @@ def _flow(ckpt: str, tag: str, pack: bool, async_sched: bool, drop=()) -> dict:
         finally:
             sp.split_kv_cache_configs = real_split
             sp.remove_split_kv_pool_patch()
-            ergo_moe._REFERENCE, ergo_model._FP8_PREFILL_BF16 = old_ref, old_flag
+            ergo_moe._REFERENCE, ergo_attention._FP8_PREFILL_BF16 = old_ref, old_flag
     if not async_sched:
         torch.save({n: r["logits"] for n, r in res.items() if not n.startswith("_")}, os.path.join(e2e.OUT, f"pack_logits_{tag}.pt"))
     res["_split_calls"] = calls
