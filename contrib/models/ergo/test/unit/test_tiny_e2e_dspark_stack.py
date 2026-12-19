@@ -103,7 +103,6 @@ STACK_ENV = {
     "VLLM_NEURON_KV_SPLIT_POOL": "1",
     "VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS": str(SLIDING_BLOCKS),
     "VLLM_NEURON_ERGO_DECODE_FLAT": "1",
-    "VLLM_NEURON_ERGO_DECODE_EXACT": "1",
     "VLLM_NEURON_ERGO_HEAD_ROWS": "1",
     "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT": "1",
     "VLLM_NEURON_PREFILL_PACK": "2",
@@ -136,41 +135,42 @@ def _waves(flow: str):
 
 
 def _worker_install_probes(worker):
-    """Count, in this worker: calls of the exact decode kernel's partial attention, and the most requests one prefill
+    """Count, in this worker: calls of flat decode attention, and the most requests one prefill
     chunk carried."""
-    import ergo_neuron.decode_exact as de
+    import ergo_neuron.attention as ea
 
     from vllm_neuron.model.qwen3.dspark_model import DSparkQwen3Model
     from vllm_neuron.utils import prefill_pack
 
-    if getattr(de, "_stack_probe", None) is not None:
+    if getattr(ea, "_stack_probe", None) is not None:
         return True
-    de._stack_probe = {"exact_calls": 0, "exact_rows": 0, "max_packed": 0, "pack_vectors": 0, "split_ring_steps": 0}
-    real_partial = de.partial_attention
+    ea._stack_probe = {"flat_calls": 0, "flat_rows": 0, "max_packed": 0, "pack_vectors": 0, "split_ring_steps": 0}
+    real_decode = ea.ErgoAttention._attention_decode_call
     real_vectors = prefill_pack.request_vectors
 
-    def partial(qg, *args, **kwargs):
-        de._stack_probe["exact_calls"] += 1
-        de._stack_probe["exact_rows"] = max(de._stack_probe["exact_rows"], int(qg.shape[0]))
-        return real_partial(qg, *args, **kwargs)
+    def decode_call(self, x, *args, **kwargs):
+        if self.sliding_window is None:
+            ea._stack_probe["flat_calls"] += 1
+            ea._stack_probe["flat_rows"] = max(ea._stack_probe["flat_rows"], int(x.shape[0]))
+        return real_decode(self, x, *args, **kwargs)
 
     def vectors(priors, lens, slots):
-        de._stack_probe["pack_vectors"] += 1
-        de._stack_probe["max_packed"] = max(de._stack_probe["max_packed"], sum(1 for n in lens if n > 0))
+        ea._stack_probe["pack_vectors"] += 1
+        ea._stack_probe["max_packed"] = max(ea._stack_probe["max_packed"], sum(1 for n in lens if n > 0))
         return real_vectors(priors, lens, slots)
 
     real_rows = DSparkQwen3Model._local_rows
 
     def rows(self, ring_slots):
         assert self.k_ring[0].shape[0] == MAX_NUM_SEQS // 2 + 1, "the ring still holds every slot"
-        de._stack_probe["split_ring_steps"] += 1
+        ea._stack_probe["split_ring_steps"] += 1
         return real_rows(self, ring_slots)
 
     DSparkQwen3Model._local_rows = rows
-    de.partial_attention = partial
+    ea.ErgoAttention._attention_decode_call = decode_call
     prefill_pack.request_vectors = vectors
     if os.environ.get(KERNEL_KV) == "1":
-        _store_the_kernels_kv(de._stack_probe)
+        _store_the_kernels_kv(ea._stack_probe)
     return True
 
 
@@ -219,9 +219,9 @@ def _store_the_kernels_kv(probe):
 
 
 def _worker_read_probes(worker):
-    import ergo_neuron.decode_exact as de
+    import ergo_neuron.attention as ea
 
-    return dict(getattr(de, "_stack_probe", None) or {})
+    return dict(getattr(ea, "_stack_probe", None) or {})
 
 
 def _rpc(llm, fn):
@@ -427,7 +427,7 @@ def test_the_stack_really_ran(runs):
         assert run["_split_calls"] == [[(GLOBAL_BLOCKS, SLIDING_BLOCKS)] * 2], (name, run["_split_calls"])
         for rank, probe in enumerate(run["_probes"] or []):
             print(f"[{name}] worker {rank}: {probe}")
-            assert probe["exact_calls"] > 0, f"{name} worker {rank}: the exact decode kernel never ran"
+            assert probe["flat_calls"] > 0, f"{name} worker {rank}: global flat decode never ran"
             assert probe["max_packed"] >= 2, f"{name} worker {rank}: no prefill chunk carried two requests"
         assert run["_probes"], f"{name}: no probe answered"
 
@@ -436,7 +436,7 @@ def test_the_row_budget_was_kept_and_shared(runs):
     if "k7_rows" not in runs:
         pytest.skip("k7_rows not selected")
     for rank, probe in enumerate(runs["k7_rows"]["_probes"] or []):
-        assert probe["exact_rows"] == ROW_BUDGET, f"worker {rank}: widest step {probe['exact_rows']} rows"
+        assert probe["flat_rows"] <= ROW_BUDGET and probe["flat_rows"] > 0, f"worker {rank}: widest step {probe['flat_rows']} rows"
     wave = runs["k7_rows"]["_counters"]["wave"]
     drafts, tokens = wave["vllm:spec_decode_num_drafts"], wave["vllm:spec_decode_num_draft_tokens"]
     assert 0 < tokens < 7 * drafts, f"{tokens} draft tokens in {drafts} drafts: no block was cut to fit the budget"

@@ -20,11 +20,9 @@ from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_
 
 from .config import (
     ErgoConfig,
-    decode_exact,
     decode_flat,
     prefill_global_flat,
 )
-from . import decode_exact as _decode_exact
 from . import prefill_flat as _prefill_flat
 from . import reduce as _reduce
 from .dcp_rows import _dcp_row_state, dcp_row_chunks
@@ -45,8 +43,6 @@ logger = logging.getLogger(__name__)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _DCP_MASK_KEY = "_ergo_dcp_decode_mask"  # per-step cache inside attn_metadata
 _DCP_FLAT_KEY = "_ergo_dcp_flat_decode"  # per-step cache inside attn_metadata (VLLM_NEURON_ERGO_DECODE_FLAT)
-_DCP_EXACT_KEY = "_ergo_dcp_exact_work"  # per-step work lists of the exact decode kernel (VLLM_NEURON_ERGO_DECODE_EXACT)
-_DCP_ROWS_TABLE_KEY = "_ergo_dcp_verify_rows_table"  # per-step table of a verify step's rows (with VLLM_NEURON_ERGO_DECODE_EXACT)
 # The decode kernel splits the table's slots over the 2 cores of an LNC 2 pair, and each core walks its half in flash tiles of 8,192
 # slots. The loop bound only means something when a core has more than one tile, and the kernel refuses it unless a core's half is a
 # whole number of tiles: the table must be wider than 16,384 slots and a multiple of 16,384.
@@ -103,7 +99,7 @@ _OPROJ_FP32_OUT = os.environ.get("VLLM_NEURON_ERGO_OPROJ_FP32_OUT", "0") == "1"
 # Prefill QKV: load the hidden states with a plain DMA and transpose them on the tensor engine (an option of the library
 # kernel) instead of a DMA transpose, which is 512 descriptors of 64 KiB per layer and core at a chunk of 2,048.
 _PREFILL_QKV_PE_TRANSPOSE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE", "0") == "1"
-# The kernel computes slot numbers on the chip, exact below 2^24 (the limit of ``decode_exact.why_not`` too); a larger pool
+# The kernel computes slot numbers on the chip, exact below 2^24; a larger pool
 # keeps the torch write, whose graphs hold pool-sized copies.
 _KV_WRITE_MAX_SLOTS = 1 << 24
 
@@ -867,7 +863,6 @@ class ErgoAttention(nn.Module):
         self._write_kv(k, v, slot_mapping, block_size, verify_rows=True)
 
     def forward_decode(self, hidden_states, positions, position_embeddings, attn_metadata):
-        decode_exact()  # raises when VLLM_NEURON_ERGO_DECODE_EXACT=1 is set without VLLM_NEURON_ERGO_DECODE_FLAT=1
         md = attn_metadata[self.layer_name]
         slot_mapping = md["slot_mapping"]
         block_size = md["block_size"]
@@ -948,7 +943,6 @@ class ErgoAttention(nn.Module):
             chunks = dcp_row_chunks(B, self.num_heads_per_rank * self.dcp_size, s_prior, s_active=S)
         masks = None
         owner_k = ctx_bound = None
-        exact = False
         # VLLM_NEURON_ERGO_DECODE_FLAT: a one-token row (plain decode, or a verify block run as rows) reads the full-width
         # table with the prior mask built on the chip from its own filled-slot count, and the flash loop stops after the
         # tiles the longest row fills. The graph no longer depends on the context bucket.
@@ -959,10 +953,7 @@ class ErgoAttention(nn.Module):
                 masks = self._dcp_verify_masks(positions, attn_metadata, chunks, B, S, block_size, s_prior)
             elif flat:
                 pos_k, owner_k, bound = self._dcp_flat_state(positions, attn_metadata, B, S, block_size)
-                exact = self._decode_exact_applies(block_size, block_table)
-                if exact:
-                    pass  # our kernel takes the rows whole: no loop bound, no calls of 8 rows
-                elif s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
+                if s_prior > _FLASH_ROUND_SLOTS and s_prior % _FLASH_ROUND_SLOTS == 0:
                     ctx_bound = bound
                     heads = self.num_heads_per_rank * self.dcp_size
                     if max(chunks) * heads >= _BOUND_Q_ROWS_LIMIT:
@@ -987,24 +978,10 @@ class ErgoAttention(nn.Module):
         # One KV head per core: drop the head dim (packed K is one dim higher).
         assert self.num_kv_heads_per_rank == 1, "decode path assumes 1 KV head per core"
 
-        if exact:
-            # VLLM_NEURON_ERGO_DECODE_EXACT: our own attention over the rows' own pages (decode_exact.py). The new
-            # rows are written before the kernel reads the pool (see _decode_exact_out).
-            write = None if verify else (
-                lambda k_rows, v_rows: self._decode_write(k_rows, v_rows, md, slot_mapping, block_size, S, fp8_kv)
-            )
-            out = self._decode_exact_out(
-                hidden_states.to(self.dtype).view(B, hidden), block_table, pos_k, owner_k, fp8_kv, block_size,
-                attn_metadata, write,
-            )
-            if self.world_size > 1:
-                out = _reduce.all_reduce(self.tp_group, out, is_decode=True)
-            return out
-
         # The pools keep their head dim: the library kernel drops it inside. Dropped here, the view is one value that all
         # calls of the step read, and once a batch runs in several calls (the loop bound: calls of 8 rows) the device
         # compiler materialised it as a copy of the whole pool.
-        k_cache, v_cache = self._decode_pools(False)
+        k_cache, v_cache = self.k_cache, self.v_cache
         x3 = hidden_states.to(self.dtype).view(B, S, hidden)
         table = block_table.to(torch.int32)
         if len(chunks) == 1:  # one call, unsliced: the plain decode graph stays as it was
@@ -1042,102 +1019,10 @@ class ErgoAttention(nn.Module):
 
     def _verify_rows_table(self, attn_metadata, block_table, S: int, row_req=None):
         """Block table of a verify step's one-token rows: each request's table once for each of its ``S`` rows, or,
-        with ``row_req`` (VLLM_NEURON_DSPARK_ROWS: the request slot of each row), the table of each row's request.
-
-        With VLLM_NEURON_ERGO_DECODE_EXACT=1 the table is built once for the step and the global layers share the
-        object, because the exact kernel keeps its work list for as long as the table object stays the same (see
-        ``_decode_exact_out``): every row then reads its own request's pages from a list built once per step, not
-        once per layer. Without the switch each layer builds its own, as before."""
-        def build():
-            if row_req is not None:
-                return block_table.index_select(0, row_req.to(torch.int64))
-            return block_table.repeat_interleave(S, dim=0)
-
-        if not decode_exact() or self.dcp_size == 1 or self.sliding_window is not None:
-            return build()
-        key = f"{_DCP_ROWS_TABLE_KEY}_{'req' if row_req is not None else S}"
-        held = attn_metadata.get(key)
-        if held is None or held[0] is not block_table or held[1] is not row_req:
-            held = attn_metadata[key] = (block_table, row_req, build())
-        return held[2]
-
-    def _decode_pools(self, exact: bool):
-        """The K and V pools a decode step hands to its attention kernel.
-
-        Our own kernel (``exact``) takes a uint8 carrier as it is bound and treats the bytes as FP8 only inside, after the
-        load into on-chip memory. An FP8 view of the graph input here would be materialised by the device compiler as a
-        copy of the whole pool (K and V: 3.6 GiB per global layer at 464,359 pages), because the same graph writes the pool
-        after the read. The library kernel is still given the FP8 view it requires."""
-        if exact and getattr(self, "_kv_view", None) is not None and self._k_store.dtype == torch.uint8:
-            return self._k_store, self._v_store
-        return self.k_cache, self.v_cache  # one bitcast each for a carrier layer
-
-    def _squeezed_pools(self, exact: bool):
-        """``_decode_pools`` without the head dimension: one KV head per core (packed K is one dim higher)."""
-        k_cache, v_cache = self._decode_pools(exact)
-        if k_cache.dim() == (5 if self.fp8_packed else 4):
-            k_cache = k_cache.squeeze(1)
-        if v_cache.dim() == 4:
-            v_cache = v_cache.squeeze(1)
-        return k_cache, v_cache
-
-    def _decode_exact_applies(self, block_size: int, block_table) -> bool:
-        """Whether this global layer's flat decode step takes our own kernel (VLLM_NEURON_ERGO_DECODE_EXACT); else the
-        library path stays. One KV head per core, a global layer, and a cache the kernel's page layout fits."""
-        if not decode_exact() or self.sliding_window is not None or self.num_kv_heads_per_rank != 1:
-            return False
-        view = getattr(self, "_kv_view", None)
-        pages = (self._k_store if view is not None else self.k_cache).shape[0]
-        return _decode_exact.eligible(
-            block_size, self.head_dim, self.num_heads_per_rank * self.dcp_size, block_table.shape[1], self.fp8_packed,
-            pages,
-        )
-
-    def _decode_exact_out(
-        self, x, block_table, local_filled, owner, fp8_kv, block_size, attn_metadata, write=None
-    ):
-        """Attention block of one flat decode step on our kernel: returns the output ``[B, hidden]`` before the TP
-        reduction. See decode_exact.py for the steps.
-
-        ``write(k_rows, v_rows)`` stores the step's new token in the cache. It runs BEFORE the kernel reads the pool, and
-        the kernel reads the pool as the write left it. The result is the same: the kernel masks every slot at or past a
-        row's fill, and the new token's slot is at the fill. In the traced graph the read then follows the write on the
-        same buffer (the order every layer of a BF16 pool already has, one layer reading the previous layer's write);
-        a read of the bound input followed by a write to it made the device compiler copy the whole FP8 pool."""
-        from vllm_neuron.functional.attention.attention_decode import _torch_rms_norm_heads
-
-        B, D, hpr = x.shape[0], self.head_dim, self.num_heads_per_rank
-        q, k, v = torch.tensor_split(x @ self.qkv_proj_weight, self.qkv_split, dim=-1)
-        q = _torch_rms_norm_heads(q.reshape(B, hpr, D), self.eps, self.q_norm_weight)
-        k = _torch_rms_norm_heads(k.reshape(B, D), self.eps, self.k_norm_weight)
-        v = v.reshape(B, D)
-        f8 = None
-        if fp8_kv:
-            view = getattr(self, "_kv_view", None)
-            f8 = view[0] if view is not None else self.k_cache.dtype
-            k_rows = (k * self.k_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)  # scaled, as the library kernel returns it
-            v_rows = (v * self.v_scale).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
-            k_new, v_new = k_rows.to(f8).to(self.dtype), v_rows.to(f8).to(self.dtype)  # what the cache will hold
-        else:
-            k_rows, v_rows, k_new, v_new = k, v, k, v
-        if write is not None:
-            write(k_rows, v_rows)
-        k_cache, v_cache = self._squeezed_pools(True)  # after the write: its result is what the kernel reads
-        qs = (q.float() * (self.scaling / self.k_scale_float)).to(self.dtype)
-        qg = self.dcp_group.all_gather(qs.contiguous(), dim=1) if self.dcp_size > 1 else qs  # [B, Hg, D]
-        # the work list depends on the table and the fills only: the layers of a step share one
-        held = attn_metadata.get(_DCP_EXACT_KEY)
-        if held is None or held[0] is not block_table or held[1] is not local_filled:
-            held = attn_metadata[_DCP_EXACT_KEY] = (block_table, local_filled, {})
-        o, m, l = _decode_exact.partial_attention(
-            qg, k_cache, v_cache, block_table.to(torch.int32), local_filled.reshape(-1), block_size, self.fp8_packed,
-            held[2], f8 if fp8_kv else None,
-        )
-        score = torch.einsum("bhd,bd->bh", qg.float(), k_new.float())
-        o, m, l = _decode_exact.add_new_token(o, m, l, score, v_new, owner.reshape(-1))
-        attn = _decode_exact.merge_group(o, m, l, self.dcp_group, self.dcp_size).reshape(B, -1)
-        w_out = self.o_proj_weight / self.v_scale_float
-        return (attn @ w_out).to(self.dtype)
+        with ``row_req`` (VLLM_NEURON_DSPARK_ROWS: the request slot of each row), the table of each row's request."""
+        if row_req is not None:
+            return block_table.index_select(0, row_req.to(torch.int64))
+        return block_table.repeat_interleave(S, dim=0)
 
     def _attention_decode_call(
         self, x, cos_k, sin_k, block_table, mask, pos_k, swa_k, sink, k_cache, v_cache, fp8_kv,

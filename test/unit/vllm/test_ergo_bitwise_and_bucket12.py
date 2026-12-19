@@ -7,8 +7,6 @@ import pytest
 import torch
 
 from contrib.models.ergo.src.dcp_rows import _dcp_row_state, _kernel_call_fits_one_tile, dcp_row_chunks
-from contrib.models.ergo.src.decode_exact import eligible as decode_exact_eligible
-from contrib.models.ergo.src.decode_exact import partial_torch as decode_exact_partial_torch
 from contrib.models.ergo.src.fp8_kv_write import (
     _decode_write_index,
     _write_packed_k_bytes,
@@ -99,18 +97,16 @@ def test_decode_bucket_12_supported_across_ergo_paths():
 
     for nb in (2048, 8192, 16384):
         assert packed_fp8_viable_for_bucket(12, 32, nb, 8, 1) is True
-
-    assert decode_exact_eligible(32, 128, 8, 2048, True, 22000) is True
-    B, H, D, block_size, t_blocks = 12, 8, 128, 32, 16
-    num_blocks = 64
-    k = torch.randn(num_blocks, 1, block_size, D, dtype=torch.bfloat16) * 0.1
-    v = torch.randn(num_blocks, 1, block_size, D, dtype=torch.bfloat16) * 0.1
-    qs = torch.randn(B, H, D, dtype=torch.bfloat16) * 0.1
-    table = torch.randint(1, num_blocks, (B, t_blocks), dtype=torch.int32)
-    filled = torch.randint(1, t_blocks * block_size, (B,), dtype=torch.int32)
-    out, m, l = decode_exact_partial_torch(qs, k, v, table, filled, block_size, False)
-    assert out.shape == (B, H, D) and torch.isfinite(out).all()
-    assert m.shape == (B, H) and l.shape == (B, H)
+        assert packed_fp8_viable_for_bucket(14, 32, nb, 8, 1) is True
+    # Both bucket 12 (96 < 128) and bucket 14 (112 < 128) stay strictly below _BOUND_Q_ROWS_LIMIT=128
+    # and run in ONE single fused attention_block_tkg call (unlike bucket 16 which splits into [8, 8]).
+    from contrib.models.ergo.src.attention import _BOUND_Q_ROWS_LIMIT
+    for b in (12, 14):
+        assert b % 2 == 0
+        assert b * 8 < _BOUND_Q_ROWS_LIMIT
+        for s_prior in (1024, 16384, 32768, 65536):
+            assert _kernel_call_fits_one_tile(b, 8, s_prior, 1) is True
+            assert dcp_row_chunks(b, 8, s_prior, 1) == [b]
 
 
 @pytest.mark.parametrize("T", [1, 12, 16, 32, 256])

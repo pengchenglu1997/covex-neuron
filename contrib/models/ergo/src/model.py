@@ -52,7 +52,6 @@ from vllm_neuron.utils.weight_loader import (
 
 from .config import (
     ErgoConfig,
-    decode_exact,
     decode_flat,
     embed_dtype,
     head_rows,
@@ -60,7 +59,6 @@ from .config import (
     prefill_global_flat,
     route_local,
 )
-from . import decode_exact as _decode_exact
 from . import decode_opt as _decode_opt
 from . import reduce as _reduce
 from .attention import ErgoAttention, verify_attn_mode
@@ -111,7 +109,7 @@ def warn_block_verify_with_flat() -> bool:
 
     A plain decode step is then flat, but a DSpark verify block keeps the mask of the whole table width: the flat
     step builds its mask on the chip from one-token rows only. The default ``rows`` form serves verify steps through
-    the flat path and, with ``VLLM_NEURON_ERGO_DECODE_EXACT=1``, through the exact kernel."""
+    the flat path through the fused library decode kernel."""
     if not (decode_flat() and verify_attn_mode() == "block"):
         return False
     logger.warning(
@@ -710,36 +708,6 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
             # The runner allocates K one dim higher (swizzled pairs) when
             # neuron_config fp8_packed_kv is set with an FP8 KV cache.
             attn.fp8_packed = attn.k_cache.dim() == attn.v_cache.dim() + 1
-        self._log_decode_exact_layers()
-
-    def _log_decode_exact_layers(self) -> None:
-        """One line at set-up: for how many global layers our own decode kernel applies (VLLM_NEURON_ERGO_DECODE_EXACT).
-        A warning with the reason when the switch is on and a layer falls back to the library kernel."""
-        if not decode_exact():
-            return
-        glob = [(i, l.self_attn) for i, l in enumerate(self.model.layers) if l.self_attn.sliding_window is None]
-        reasons: dict[str, list[int]] = {}
-        for i, a in glob:
-            if a.num_kv_heads_per_rank != 1:
-                why = f"{a.num_kv_heads_per_rank} KV heads per rank (needs 1)"
-            else:
-                why = _decode_exact.why_not(
-                    a._v_store.shape[-2], a.head_dim, a.num_heads_per_rank * a.dcp_size, 1, a.fp8_packed,
-                    a._v_store.shape[0],
-                )
-            if why is not None:
-                reasons.setdefault(why, []).append(i)
-        fallback = sum(len(v) for v in reasons.values())
-        msg = "Ergo decode kernel (VLLM_NEURON_ERGO_DECODE_EXACT): our own kernel applies to %d of %d global layers" % (
-            len(glob) - fallback, len(glob),
-        )
-        if fallback:
-            logger.warning(
-                "%s; %d fall back to the library kernel: %s", msg, fallback,
-                "; ".join(f"layers {v}: {k}" for k, v in reasons.items()),
-            )
-        else:
-            logger.info(msg)
 
     # -- weights --------------------------------------------------------------
 

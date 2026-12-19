@@ -25,7 +25,6 @@ EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
 HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
 ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
 DECODE_FLAT_ENV = "VLLM_NEURON_ERGO_DECODE_FLAT"
-DECODE_EXACT_ENV = "VLLM_NEURON_ERGO_DECODE_EXACT"
 PREFILL_GLOBAL_FLAT_ENV = "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT"
 
 
@@ -57,16 +56,6 @@ def decode_flat() -> bool:
     fills. Off by default. Read when the graph is traced; the runner reads the same variable to drop
     the context buckets."""
     return _flag(DECODE_FLAT_ENV)
-
-
-def decode_exact() -> bool:
-    """``VLLM_NEURON_ERGO_DECODE_EXACT=1``: the global layers of a flat decode step run our own attention kernel over
-    each row's own pages (work list exact to 512 slots per row), not the library kernel with its loop bound. Needs
-    ``VLLM_NEURON_ERGO_DECODE_FLAT=1`` (raises without it). Off by default. Read when the graph is traced."""
-    on = _flag(DECODE_EXACT_ENV)
-    if on and not decode_flat():
-        raise ValueError(f"{DECODE_EXACT_ENV}=1 needs {DECODE_FLAT_ENV}=1")
-    return on
 
 
 def prefill_global_flat() -> bool:
