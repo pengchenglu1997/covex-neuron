@@ -59,7 +59,10 @@ def _transpose_tiles(dst, src, ident, n, T):
 
 
 @nki.jit(mode="trace")
-def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge: str = "auto", nbuf: int = 6):
+def ergo_moe_tkg_ctl_kernel(
+    x, ids, count, up_weight, up_scale, down_weight, dge: str = "auto", nbuf: int = 6,
+    down_scale=None, expert_norm=None, comb=None, eps: float = 1e-6,
+):
     """Column-tiled decode kernel with one loop over the busy experts only.
 
     A runtime-trip loop per expert would cost a fixed ~20 µs even when it runs
@@ -69,18 +72,29 @@ def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge
     to a fixed 1x1 tile, which every weight, scale and output DMA uses as an
     indirect ``scalar_offset`` on the expert dimension.
 
+    When ``down_scale``, ``expert_norm`` and ``comb`` (fp32 ``[E, T]``) are
+    provided, the kernel fuses the entire Ergo epilogue in SBUF across LNC2
+    (half-H ``sendrecv`` partial reduction, ``down_scale``, per-expert RMSNorm,
+    ``expert_norm``, routing weight multiply, and accumulation across busy
+    experts) and returns fp32 ``[T, H]`` directly without materializing
+    ``[2, E, T, H]`` in HBM.
+
     Args:
         x: bf16 ``[T, H]`` tokens, T <= 32.
         up_weight: FP8 bits ``[E, H, I]``; up_scale: fp32 ``[E, I]``.
-        down_weight: FP8 bits ``[E, I, H]`` (the caller applies its scale).
+        down_weight: FP8 bits ``[E, I, H]``.
         dge: how the weight DMAs inside the loop get their descriptors: "auto"
             (compiler: software DGE on GpSimd), "hw" (DGE hardware block) or
             "hw2" (hardware DGE alternating between the Sync and Scalar queues).
         nbuf: weight buffers per projection (weight DMAs in flight at once).
+        down_scale: optional fp32 ``[E, H]`` for fused epilogue.
+        expert_norm: optional fp32 ``[E, H]`` for fused epilogue.
+        comb: optional fp32 ``[E, T]`` routing weights for fused epilogue.
+        eps: RMSNorm epsilon for fused epilogue.
 
     Returns:
-        fp32 ``[2, E, T, H]``: per physical core, the partial (over its half
-        of I) of ``relu(x Wu su)^2 Wd``. Idle experts' entries are not written.
+        fp32 ``[T, H]`` when fused (``down_scale is not None``); otherwise
+        fp32 ``[2, E, T, H]`` per-core partials.
     """
     T, H = x.shape
     E, _, I = up_weight.shape
@@ -91,17 +105,25 @@ def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge
     NQ = Ih // CT_N
     HQ = H // CT_N
     QB = P // CT
+    fused = down_scale is not None
     assert T <= CT and NQ <= QB and HQ % QB == 0 and HT % UP_G == 0, (
         f"moe_tkg shape limits: (1) T={T} <= CT={CT}; (2) NQ={NQ} (= I/n_shards/{CT_N}, I={I}, n_shards={n_shards}) "
         f"<= QB={QB}; (3) HQ={HQ} (= H/{CT_N}, H={H}) divisible by QB={QB} (the tiny test model's hidden size 512 "
         f"fails this term; Ergo's 8192 and the 2048 tiny model hold); (4) HT={HT} (= H/{P}) divisible by UP_G={UP_G}"
     )
+    if fused:
+        assert expert_norm is not None and comb is not None and H % n_shards == 0
 
     f8 = expert_fp8_dtype(up_weight)  # e5m2 (default format) or legacy e4m3, as the tensor holds
     assert expert_fp8_dtype(down_weight) == f8, "up and down weights must share one FP8 format"
     up_w = up_weight.view(f8)
     dn_w = down_weight.view(f8)
-    out = nl.ndarray((n_shards, E, T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    Hh = H // n_shards
+    out = (
+        nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+        if fused
+        else nl.ndarray((n_shards, E, T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    )
     mode = {"auto": nisa.dge_mode.unknown, "hw": nisa.dge_mode.hwdge, "hw2": nisa.dge_mode.hwdge}[dge]
     engines = [nisa.engine.sync, nisa.engine.scalar] if dge == "hw2" else [nisa.engine.unknown] * 2
 
@@ -126,6 +148,18 @@ def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge
     h = nl.ndarray((T, Ih), dtype=x.dtype, buffer=nl.sbuf)
     hT = nl.ndarray((P, IT, T), dtype=x.dtype, buffer=nl.sbuf)
     y = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.sbuf)
+
+    if fused:
+        acc = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(acc, value=0.0)
+        y_half = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+        tmp_h = nl.ndarray((T, Hh), dtype=nl.float32, buffer=nl.sbuf)
+        eps_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.memset(eps_sb, value=eps)
+        ss_local = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        ss_peer = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        r_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
+        w_sb = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
 
     def body(i):
         nisa.tensor_copy(dst=cur, src=ids_sb.select(1, i))
@@ -168,8 +202,47 @@ def ergo_moe_tkg_ctl_kernel(x, ids, count, up_weight, up_scale, down_weight, dge
         for k in range(HQ):
             q = k % QB
             nisa.tensor_copy(dst=y[0:T, k * CT_N:(k + 1) * CT_N], src=ps_dn[k // QB][q * CT:q * CT + T, 0:CT_N])
-        nisa.dma_copy(dst=out.ap(pattern=[[H, T], [1, H]], offset=s * E * T * H, scalar_offset=cur, indirect_dim=1),
-                      src=y)
+
+        if fused:
+            # Half-H LNC2 reduce-scatter + down_scale + RMSNorm + expert_norm + routing weight + accumulate.
+            if n_shards == 2:
+                nisa.sendrecv(
+                    src=y[0:T, (1 - s) * Hh:(2 - s) * Hh],
+                    dst=tmp_h[0:T, 0:Hh],
+                    send_to_rank=(1 - s),
+                    recv_from_rank=(1 - s),
+                    pipe_id=0,
+                )
+                nisa.tensor_tensor(dst=y_half, data1=y[0:T, s * Hh:(s + 1) * Hh], data2=tmp_h, op=nl.add)
+            else:
+                nisa.tensor_copy(dst=y_half, src=y)
+            nisa.dma_copy(dst=tmp_h, src=down_scale.ap(pattern=[[0, T], [1, Hh]], offset=s * Hh,
+                                                       scalar_offset=cur, indirect_dim=0))
+            nisa.tensor_tensor(dst=y_half, data1=y_half, data2=tmp_h, op=nl.multiply)
+            nisa.activation_reduce(dst=tmp_h, op=nl.square, data=y_half, reduce_op=nl.add, reduce_res=ss_local)
+            if n_shards == 2:
+                nisa.sendrecv(
+                    src=ss_local,
+                    dst=ss_peer,
+                    send_to_rank=(1 - s),
+                    recv_from_rank=(1 - s),
+                    pipe_id=1,
+                )
+                nisa.tensor_tensor(dst=ss_local, data1=ss_local, data2=ss_peer, op=nl.add)
+            nisa.activation(dst=r_sb, op=nl.rsqrt, data=ss_local, scale=1.0 / H, bias=eps_sb)
+            nisa.dma_copy(dst=w_sb, src=comb.ap(pattern=[[1, T], [1, 1]], offset=0,
+                                                scalar_offset=cur, indirect_dim=0))
+            nisa.tensor_tensor(dst=r_sb, data1=r_sb, data2=w_sb, op=nl.multiply)
+            nisa.dma_copy(dst=tmp_h, src=expert_norm.ap(pattern=[[0, T], [1, Hh]], offset=s * Hh,
+                                                        scalar_offset=cur, indirect_dim=0))
+            nisa.scalar_tensor_tensor(dst=y_half, data=y_half, op0=nl.multiply, operand0=r_sb,
+                                      op1=nl.multiply, operand1=tmp_h)
+            nisa.tensor_tensor(dst=acc, data1=acc, data2=y_half, op=nl.add)
+        else:
+            nisa.dma_copy(dst=out.ap(pattern=[[H, T], [1, H]], offset=s * E * T * H, scalar_offset=cur, indirect_dim=1),
+                          src=y)
 
     nl.fori_loop(0, cnt, body)
+    if fused:
+        nisa.dma_copy(dst=out[0:T, s * Hh:(s + 1) * Hh], src=acc)
     return out

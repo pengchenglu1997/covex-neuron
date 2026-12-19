@@ -87,3 +87,32 @@ def test_ergo_post_norm_gate_pre_norm_kernel_parity(T):
     )
     torch.testing.assert_close(torch.as_tensor(got_hidden), ref_hidden, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(torch.as_tensor(got_normed), ref_normed, rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(os.environ.get("ERGO_RUN_BIRSIM") != "1", reason="opt-in: set ERGO_RUN_BIRSIM=1")
+@pytest.mark.parametrize("T", [16, 2048])
+def test_norm_gate_birsim_production_shape(T):
+    from nki.framework.compiled import StandaloneKernel
+
+    H = 8192
+    rng = np.random.default_rng(700 + T)
+    branch = rng.standard_normal((T, H)).astype(np.float32) * 1.5
+    residual = rng.standard_normal((T, H)).astype(np.float32) * 1.5
+    post_w = (rng.standard_normal((1, H)).astype(np.float32) * 0.3 + 1.0)
+    gate_a = (1.0 / (1.0 + np.exp(-rng.standard_normal((1, H))))).astype(np.float32)
+    gate_b = (1.0 / (1.0 + np.exp(-rng.standard_normal((1, H))))).astype(np.float32)
+    pre_w = (rng.standard_normal((1, H)).astype(np.float32) * 0.3 + 1.0)
+
+    got_h, got_n = StandaloneKernel(
+        func=ergo_post_norm_gate_pre_norm_kernel.func, target="trn2", _enable_simulation=True, lnc=2
+    )(branch=branch, residual=residual, post_w=post_w, gate_a=gate_a, gate_b=gate_b, pre_w=pre_w, eps=EPS)
+    ref_h = torch.from_numpy(gate_a) * rms_norm_fp32(
+        torch.from_numpy(branch), torch.from_numpy(post_w).squeeze(0), EPS
+    ) + torch.from_numpy(gate_b) * torch.from_numpy(residual)
+    ref_n = rms_norm_fp32(ref_h, torch.from_numpy(pre_w).squeeze(0), EPS).to(torch.bfloat16)
+    torch.testing.assert_close(torch.from_numpy(np.asarray(got_h, np.float32).copy()), ref_h, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        torch.from_numpy(np.asarray(got_n, np.float32).copy()).to(torch.bfloat16), ref_n, rtol=1e-2, atol=2e-2
+    )
+

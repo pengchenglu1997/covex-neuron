@@ -323,14 +323,11 @@ class ErgoMoE(nn.Module):
         out = wrap_nki(kernel)[2](
             x=x, ids=ids, count=active.sum().to(torch.int32).view(1, 1),
             up_weight=self.up_weight, up_scale=self.up_scale, down_weight=self.down_weight,
+            down_scale=self.down_scale, expert_norm=self.expert_norm,
+            comb=comb.t().contiguous(), eps=self.eps,
             dge="auto", nbuf=6,
         )
-        out = out[0] if isinstance(out, (tuple, list)) else out
-        y = out.sum(0).transpose(1, 2) * self.down_scale.unsqueeze(2)    # [El, H, T]
-        y = torch.where(active.view(-1, 1, 1), y, 0.0)  # skipped: never written
-        r = torch.rsqrt(y.square().mean(dim=1) + self.eps)                # [El, T]
-        w = comb.t() * r                                                  # [El, T]
-        return (y * w.unsqueeze(1) * self.expert_norm.unsqueeze(2)).sum(0).t()
+        return out[0] if isinstance(out, (tuple, list)) else out
 
     def _routed_blocksparse(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         """Local experts on their routed tokens only (prefill). fp32 ``[T, H]``."""
