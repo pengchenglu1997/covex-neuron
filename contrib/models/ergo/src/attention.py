@@ -48,10 +48,10 @@ _DCP_FLAT_KEY = "_ergo_dcp_flat_decode"  # per-step cache inside attn_metadata (
 # whole number of tiles: the table must be wider than 16,384 slots and a multiple of 16,384.
 _FLASH_ROUND_SLOTS = 2 * 8192
 # nkilib 2.34 attention_block_tkg with CP and the loop bound (max_context_len): a call with 128 or more query rows (rows x the 8 heads
-# gathered over the DCP group, so 16 rows at DCP 8) returns NaN, while 15 or fewer rows and the same call without the bound are right
-# (test_nki_sim_decode_flat.py, strict xfail). Such a batch runs in calls of 8 rows (64 query rows) when the bound is used.
+# gathered over the DCP group, so 16 rows at DCP 8) returns NaN, while up to 14 rows (112 query rows, verified in W=8 multi-rank sim
+# and trn2 BIRSim) and the same call without the bound are right. Larger batches run in even chunks capped at _BOUND_CALL_ROWS.
 _BOUND_Q_ROWS_LIMIT = 128
-_BOUND_CALL_ROWS = 8
+_BOUND_CALL_ROWS = 14
 # Global-layer prefill with a packed FP8 KV cache. On trn2 the KV-parallel segmented
 # kernel's packed-FP8 read gave a degenerate first token for every prompt past the
 # first 256 tokens (2026-12-13), while the same kernel on a BF16 cache is correct.
@@ -1003,8 +1003,11 @@ class ErgoAttention(nn.Module):
                     heads = self.num_heads_per_rank * self.dcp_size
                     if max(chunks) * heads >= _BOUND_Q_ROWS_LIMIT:
                         # The kernel's loop bound gives NaN once a call holds 128 query rows (see the note at the constant):
-                        # run the batch in calls of _BOUND_CALL_ROWS rows. Rows are independent, so the answer is the same.
-                        chunks = [_BOUND_CALL_ROWS] * (B // _BOUND_CALL_ROWS) + ([B % _BOUND_CALL_ROWS] if B % _BOUND_CALL_ROWS else [])
+                        # split into the largest even chunks <= _BOUND_CALL_ROWS that stay below _BOUND_Q_ROWS_LIMIT.
+                        step = min(_BOUND_CALL_ROWS, max(1, (_BOUND_Q_ROWS_LIMIT - 1) // heads))
+                        if step >= 2 and step % 2 == 1:
+                            step -= 1
+                        chunks = [step] * (B // step) + ([B % step] if B % step else [])
             else:
                 mask = self._dcp_decode_mask(positions, attn_metadata, B, S, block_size, s_prior)
             if not flat:
