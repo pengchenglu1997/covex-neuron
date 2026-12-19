@@ -191,8 +191,8 @@ def _write_packed_k_bytes_lane_scatter(k_bytes, k_rows, blocks, heads, positions
     if pre is None:
         zeros = torch.zeros_like(blocks)
         live = blocks > 0
-        odd = positions % 2 == 1
-        index = (torch.where(live, blocks, zeros), heads, torch.where(live, positions // 2, zeros))
+        odd = (positions & 1) == 1
+        index = (torch.where(live, blocks, zeros), heads, torch.where(live, positions >> 1, zeros))
         lane = (live & odd).long()  # 0 for even positions and for dead rows
     else:
         live, index = pre["live"], pre["kidx"]

@@ -775,9 +775,14 @@ class ErgoAttention(nn.Module):
         if state is not None:
             return state
         local_filled, owner = _dcp_row_state(positions, B, S, block_size, self.dcp_size, self.dcp_group)
-        n = positions.view(B, S)[:, 0:1].to(torch.float32)
         vblock = block_size * self.dcp_size
-        bound = (torch.div(n + (vblock - 1), vblock, rounding_mode="trunc") * block_size).max()
+        if vblock > 0 and (vblock & (vblock - 1)) == 0:
+            v_shift = vblock.bit_length() - 1
+            n_int = positions.view(B, S)[:, 0:1].to(torch.int32).clamp(min=0)
+            bound = (((n_int + (vblock - 1)) >> v_shift) * block_size).max()
+        else:
+            n = positions.view(B, S)[:, 0:1].to(torch.float32)
+            bound = (torch.div(n + (vblock - 1), vblock, rounding_mode="trunc") * block_size).max()
         state = (local_filled, owner, bound.to(torch.int32).view(1))
         attn_metadata[_DCP_FLAT_KEY] = state
         return state
