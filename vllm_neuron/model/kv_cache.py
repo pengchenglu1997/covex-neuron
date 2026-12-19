@@ -1153,6 +1153,11 @@ def paged_slot_indices(
         torch.full_like(slot_mapping, _NULL_BLOCK_ID),
         slot_mapping,
     )
+    # safe_slots is guaranteed in [0, max_slot), so bitwise shift/mask is bit-exact for power-of-2 block sizes
+    # and avoids slow signed integer division / remainder instructions on Trainium.
+    if block_size > 0 and (block_size & (block_size - 1)) == 0:
+        shift = block_size.bit_length() - 1
+        return safe_slots >> shift, safe_slots & (block_size - 1)
     return safe_slots // block_size, safe_slots % block_size
 
 

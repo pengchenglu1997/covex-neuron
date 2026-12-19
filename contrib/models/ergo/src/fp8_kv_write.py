@@ -58,9 +58,9 @@ def _write_packed_k(k_cache, k_rows, blocks, heads, positions):
     row per pass: even positions first, then odd ones. Shapes stay static.
     """
     zeros = torch.zeros_like(blocks)
-    base = positions - positions % 2
+    base = positions & ~1
     for parity in (0, 1):
-        live = (positions % 2 == parity) & (blocks > 0)
+        live = ((positions & 1) == parity) & (blocks > 0)
         row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
         blk = torch.where(live, blocks, zeros)
         null_row = torch.zeros_like(k_rows)
@@ -84,10 +84,10 @@ def _write_packed_k_words(words, k_rows, blocks, heads, positions):
     [pairs, D] tensors are ever bitcast, never the cache.
     """
     zeros = torch.zeros_like(blocks)
-    base = positions - positions % 2
+    base = positions & ~1
     d = k_rows.shape[-1]
     for parity in (0, 1):
-        live = (positions % 2 == parity) & (blocks > 0)
+        live = ((positions & 1) == parity) & (blocks > 0)
         row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
         blk = torch.where(live, blocks, zeros)
         null_row = torch.zeros_like(k_rows)
@@ -98,7 +98,7 @@ def _write_packed_k_words(words, k_rows, blocks, heads, positions):
         use0 = valid[:, 0]
         pair_valid = valid.any(dim=1)
         blk_p = torch.where(use0, b0, b1)
-        outer_p = torch.where(use0, base // 2, (base + 1) // 2)
+        outer_p = torch.where(use0, base >> 1, (base + 1) >> 1)
         # All-null pairs self-write block-0 scratch: the merge keeps the stored bytes.
         blk_p = torch.where(pair_valid, blk_p, zeros)
         outer_p = torch.where(pair_valid, outer_p, zeros)
@@ -117,9 +117,9 @@ def _write_packed_k_bytes(k_bytes, k_rows, blocks, heads, positions):
     tensors are touched, never a cache-sized view.
     """
     zeros = torch.zeros_like(blocks)
-    base = positions - positions % 2
+    base = positions & ~1
     for parity in (0, 1):
-        live = (positions % 2 == parity) & (blocks > 0)
+        live = ((positions & 1) == parity) & (blocks > 0)
         row = torch.where(live.unsqueeze(-1), k_rows, torch.zeros_like(k_rows))
         blk = torch.where(live, blocks, zeros)
         null_row = torch.zeros_like(k_rows)
@@ -130,7 +130,7 @@ def _write_packed_k_bytes(k_bytes, k_rows, blocks, heads, positions):
         use0 = valid[:, 0]
         pair_valid = valid.any(dim=1)
         blk_p = torch.where(use0, b0, b1)
-        outer_p = torch.where(use0, base // 2, (base + 1) // 2)
+        outer_p = torch.where(use0, base >> 1, (base + 1) >> 1)
         # All-null pairs self-write block-0 scratch: the merge keeps the stored bytes.
         blk_p = torch.where(pair_valid, blk_p, zeros)
         outer_p = torch.where(pair_valid, outer_p, zeros)
@@ -155,8 +155,8 @@ def _write_packed_k_bytes_one_pass(k_bytes, k_rows, blocks, heads, positions):
     """
     zeros = torch.zeros_like(blocks)
     live = blocks > 0
-    odd = positions % 2 == 1
-    index = (torch.where(live, blocks, zeros), heads, torch.where(live, positions // 2, zeros))
+    odd = (positions & 1) == 1
+    index = (torch.where(live, blocks, zeros), heads, torch.where(live, positions >> 1, zeros))
     take = torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1)  # [n, 1, 2]
     _merge_packed_k_slots(k_bytes, index, take, k_rows)
 
@@ -215,7 +215,7 @@ def _decode_write_index(slot_mapping, block_size, num_blocks, nkh, device):
     blocks, positions = blocks.repeat(nkh), pos.repeat(nkh)
     zeros = torch.zeros_like(blocks)
     live = blocks > 0
-    odd = positions % 2 == 1
+    odd = (positions & 1) == 1
     return {
         "blocks": blocks,
         "heads": heads,
@@ -223,7 +223,7 @@ def _decode_write_index(slot_mapping, block_size, num_blocks, nkh, device):
         "index": (blocks, heads, positions),
         "live": live,
         "odd": odd,
-        "kidx": (torch.where(live, blocks, zeros), heads, torch.where(live, positions // 2, zeros)),
+        "kidx": (torch.where(live, blocks, zeros), heads, torch.where(live, positions >> 1, zeros)),
         "take": torch.stack((live & ~odd, live & odd), dim=1).unsqueeze(1),  # [n, 1, 2]
     }
 

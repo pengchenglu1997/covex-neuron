@@ -531,7 +531,7 @@ class ErgoAttention(nn.Module):
         blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
         slot = torch.where(blocks > 0, blocks.to(torch.int32) * block_size + pos.to(torch.int32), -1)
         rows = k_flat.to(pool.dtype).view(torch.uint8)
-        calls = [torch.where(pos % 2 == lane, slot, -1) for lane in (0, 1)] if per_lane else [slot]
+        calls = [torch.where((pos & 1) == lane, slot, -1) for lane in (0, 1)] if per_lane else [slot]
         for part in calls:
             wrap_nki(kv_write_packed_k_kernel)[get_logical_nc_config()](
                 K=pool, k_new=rows, slot=part.reshape(-1, 1).to(torch.int32)
@@ -796,12 +796,26 @@ class ErgoAttention(nn.Module):
             return cached
         W = self.dcp_size
         R = self.dcp_group.rank_in_group_tensor.to(torch.float32)
-        pos = positions.view(B, S).to(torch.float32)
         vblock = block_size * W
-        full = torch.div(pos, vblock, rounding_mode="trunc")
-        rem = pos - full * vblock
-        local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
-        owner = (torch.div(rem, block_size, rounding_mode="trunc") % W == R).float()
+        if (
+            block_size > 0
+            and (block_size & (block_size - 1)) == 0
+            and W > 0
+            and (W & (W - 1)) == 0
+        ):
+            pos_int = positions.view(B, S).to(torch.int32).clamp(min=0)
+            b_shift = block_size.bit_length() - 1
+            v_shift = vblock.bit_length() - 1
+            full = (pos_int >> v_shift).to(torch.float32)
+            rem = (pos_int & (vblock - 1)).to(torch.float32)
+            local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
+            owner = (((pos_int >> b_shift) & (W - 1)).to(torch.float32) == R).float()
+        else:
+            pos = positions.view(B, S).to(torch.float32)
+            full = torch.div(pos, vblock, rounding_mode="trunc")
+            rem = pos - full * vblock
+            local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
+            owner = (torch.div(rem, block_size, rounding_mode="trunc") % W == R).float()
         masks, i = [], 0
         for n in chunks:
             masks.append(

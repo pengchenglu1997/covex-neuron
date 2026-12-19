@@ -61,9 +61,23 @@ def _dcp_row_state(positions, B, S, block_size, W, dcp_group):
         rank 0 holds tokens 0..31 and 64..95: local_filled 64, owner 0;
         rank 1 holds tokens 32..63 and 96..99: local_filled 36, owner 1 (token 100 goes to block 3).
     """
-    n = positions.view(B, S)[:, 0:1].to(torch.float32)  # prior tokens per line
     R = dcp_group.rank_in_group_tensor.to(torch.float32)
     vblock = block_size * W
+    if (
+        block_size > 0
+        and (block_size & (block_size - 1)) == 0
+        and W > 0
+        and (W & (W - 1)) == 0
+    ):
+        n_int = positions.view(B, S)[:, 0:1].to(torch.int32).clamp(min=0)
+        b_shift = block_size.bit_length() - 1
+        v_shift = vblock.bit_length() - 1
+        full = (n_int >> v_shift).to(torch.float32)
+        rem = (n_int & (vblock - 1)).to(torch.float32)
+        local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
+        owner = ((n_int >> b_shift) & (W - 1)).to(torch.float32)
+        return local_filled, (owner == R).float()
+    n = positions.view(B, S)[:, 0:1].to(torch.float32)  # prior tokens per line
     full = torch.div(n, vblock, rounding_mode="trunc")
     rem = n - full * vblock
     local_filled = full * block_size + torch.clamp(rem - R * block_size, min=0, max=block_size)
