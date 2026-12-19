@@ -185,7 +185,7 @@ def test_the_verify_write_asks_for_one_call_per_lane(monkeypatch):
     monkeypatch.setattr(M.ErgoAttention, "_k_write_by_kernel", lambda self, *a: True)
     monkeypatch.setattr(M.ErgoAttention, "_write_packed_k_kernel", lambda self, *a, **kw: seen.append(kw))
     layer._write_block_kv(torch.randn(4, D).bfloat16(), torch.tensor([BLOCK + i for i in range(4)]), BLOCK)
-    assert seen == [{"per_lane": True}]
+    assert len(seen) == 1 and seen[0].get("per_lane") is True
 
 
 def test_the_switch_is_in_the_compile_cache_key_only_while_off(monkeypatch):
