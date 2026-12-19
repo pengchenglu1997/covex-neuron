@@ -111,3 +111,27 @@ def test_decode_bucket_12_supported_across_ergo_paths():
     out, m, l = decode_exact_partial_torch(qs, k, v, table, filled, block_size, False)
     assert out.shape == (B, H, D) and torch.isfinite(out).all()
     assert m.shape == (B, H) and l.shape == (B, H)
+
+
+@pytest.mark.parametrize("T", [1, 12, 16, 32, 256])
+def test_local_dense_routing_bit_exact_with_scatter_and_slice(T):
+    from contrib.models.ergo.src.moe import dense_routing, local_dense_routing
+
+    E, world, k = 256, 64, 8
+    El = E // world
+    g = torch.Generator().manual_seed(T * 13)
+    logits = torch.randn((T, E), generator=g)
+    vals, ids = torch.topk(logits, k, dim=-1)
+    weights = torch.softmax(vals, dim=-1)
+    full = dense_routing(weights, ids, E)
+    for r in (0, 1, 7, 31, 63):
+        grp = SimpleNamespace(
+            world_size=world,
+            rank_in_group=r,
+            rank_in_group_tensor=torch.tensor([r], dtype=torch.int32),
+        )
+        got = local_dense_routing(weights, ids, El, grp)
+        want = full[:, r * El : (r + 1) * El]
+        assert got.dtype == want.dtype == torch.float32
+        assert torch.equal(got, want)
+

@@ -102,6 +102,27 @@ def dense_routing(weights: torch.Tensor, ids: torch.Tensor, num_experts: int) ->
     return dense.scatter(1, ids, weights)
 
 
+def local_dense_routing(
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    num_local: int,
+    tp_group,
+) -> torch.Tensor:
+    """``[T, El]`` fp32 local-expert routing weights without scattering into ``[T, E]``.
+
+    Bit-exact with ``shard_select(dense_routing(weights, ids, E), 1, tp_group)`` for distinct top-k
+    expert ids per token, and SPMD-safe via ``tp_group.rank_in_group_tensor``.
+    """
+    rank = getattr(tp_group, "rank_in_group_tensor", None)
+    if rank is None:
+        start = torch.tensor(tp_group.rank_in_group * num_local, dtype=ids.dtype, device=ids.device)
+    else:
+        start = rank.to(device=ids.device, dtype=ids.dtype).reshape(()) * num_local
+    local_ids = start + torch.arange(num_local, dtype=ids.dtype, device=ids.device)
+    match = ids.unsqueeze(-1) == local_ids  # [T, k, El]
+    return (weights.unsqueeze(-1) * match.to(weights.dtype)).sum(dim=1)
+
+
 def expert_ffn(
     x: torch.Tensor,
     up_w: torch.Tensor,
@@ -356,9 +377,10 @@ class ErgoMoE(nn.Module):
             weights, ids = routing[:, : self.top_k], routing[:, self.top_k :].to(torch.int64)
         if token_mask is not None and token_mask.shape[0] == x.shape[0]:
             weights = weights * token_mask.unsqueeze(1).to(weights.dtype)  # padding: route nowhere
-        comb = dense_routing(weights, ids, self.num_experts)          # [T, E]
         if self.tp_group.world_size > 1:
-            comb = shard_select(comb, 1, self.tp_group)               # [T, El]
+            comb = local_dense_routing(weights, ids, self.num_local, self.tp_group)  # [T, El]
+        else:
+            comb = dense_routing(weights, ids, self.num_experts)                     # [T, E]
 
         path = moe_path(x.shape[0], _REFERENCE)
         if path == "compacted":
