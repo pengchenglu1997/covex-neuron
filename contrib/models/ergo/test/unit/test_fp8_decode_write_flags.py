@@ -18,7 +18,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-import ergo_neuron.model as M
+import ergo_neuron.attention as M
 from ergo_neuron.model import ErgoAttention
 
 FP8 = torch.float8_e4m3fn
@@ -588,7 +588,7 @@ def _import_model(env_extra):
 
     env = {k: v for k, v in os.environ.items() if k not in (SKIP, ALLOW)}
     env.update(env_extra)
-    code = "import logging; logging.basicConfig(level=logging.WARNING); import ergo_neuron.model as m; print('SKIP=%s' % m._DIAG_SKIP_KV_WRITE)"
+    code = "import logging; logging.basicConfig(level=logging.WARNING); import ergo_neuron.model; import ergo_neuron.attention as m; print('SKIP=%s' % m._DIAG_SKIP_KV_WRITE)"
     return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
 
 

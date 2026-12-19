@@ -64,7 +64,11 @@ def tiny_config(**overrides) -> dict:
     return cfg
 
 
-def make_tiny_checkpoint(directory: str, seed: int = 1234, **overrides) -> str:
+def make_tiny_checkpoint(directory: str, seed: int = 1234, same_experts: bool = False, **overrides) -> str:
+    """Write the checkpoint. ``same_experts``: every routed expert of a layer is a copy of its expert 0 (weights,
+    scales and output norm), so the layer output does not depend on which experts the router picks. A test that
+    compares two runs whose rounding differs uses it: with random experts, a router near-tie that flips changes
+    the output of that token completely. The router itself stays random."""
     cfg = tiny_config(**overrides)
     g = torch.Generator().manual_seed(seed)
 
@@ -118,6 +122,9 @@ def make_tiny_checkpoint(directory: str, seed: int = 1234, **overrides) -> str:
             t[f"{f}.down_proj"] = mx_blocks(E, H, I // 2)
             t[f"{f}.down_proj_scale"] = mx_scales(E, H, I // 32)
             t[f"{f}.expert_output_norm.scale"] = norm(E, H)
+            if same_experts:
+                for name in ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale", "expert_output_norm.scale"):
+                    t[f"{f}.{name}"] = t[f"{f}.{name}"][:1].expand_as(t[f"{f}.{name}"]).clone()
             t[f"{f}.shared_up_proj"] = bf16(H, Is, std=0.05)
             t[f"{f}.shared_down_proj"] = bf16(Is, H, std=0.05)
             t[f"{f}.shared_expert_output_norm.scale"] = norm(H)

@@ -5,9 +5,12 @@ Official text (POLICY.md, MODELS.md): chip-to-chip reductions (AllReduce, Reduce
 MoE EP combine) are "Native: BF16 input, FP32 accumulation". The Neuron collectives take no
 accumulation-dtype argument (the lowering passes the tensor's own dtype), so the only way to
 state FP32 accumulation in the graph is an FP32 tensor: upcast the BF16 partial before the
-collective, downcast the sum after it. The values entering the collective are the same
-BF16-rounded partials as before, so the input stays "BF16 input"; only the adds change.
-The wire carries FP32, twice the bytes.
+collective, downcast the sum after it. The wire carries FP32, twice the bytes.
+
+A partial that is BF16 by nature (attention o_proj, dense MLP, shared expert: a BF16 matmul
+output) enters with its own values. The routed expert partial comes out of the MoE kernels in
+FP32 and enters as it is: ``ErgoDecoderLayer._ffn`` does not round it to BF16 first while this
+phase accumulates in FP32, and the sum stays FP32 up to the residual add.
 
 Switch ``VLLM_NEURON_ERGO_FP32_REDUCE``:
 
@@ -38,8 +41,9 @@ def describe(world_size: int, num_layers: int, num_dense: int) -> str:
     """One log line naming the accumulation dtype of every reduction per phase (run-log evidence).
 
     Per layer: one attention o_proj reduction, plus the dense MLP reduction (dense layers) or
-    the routed + shared reduction (MoE layers). The embedding reductions are FP32 already
-    (its table and output are FP32) and the DCP combines are inside library kernels.
+    the routed + shared reduction (MoE layers). The embedding reduction is FP32 in both table
+    dtypes (the lookup is cast up before the collective; VLLM_NEURON_ERGO_EMBED_DTYPE=bf16 only
+    stores the table in BF16) and the DCP combines are inside library kernels.
     """
     if world_size == 1:
         return "Ergo reductions: TP world 1, no cross-chip reduction"
@@ -74,3 +78,13 @@ def reduce_scatter(group, x: torch.Tensor, is_decode: bool, dim: int = 0) -> tor
     if not fp32_reduce(is_decode) or x.dtype == torch.float32:
         return group.reduce_scatter(x, dim=dim)
     return group.reduce_scatter(x.float(), dim=dim).to(x.dtype)
+
+
+def reduce_scatter_f32(group, x32: torch.Tensor, out_dtype: torch.dtype, dim: int = 0) -> torch.Tensor:
+    """Sum an FP32 partial ``x32`` over the group, scatter ``dim``; returns the shard in ``out_dtype``.
+
+    The partial is already FP32 when it enters (the o_proj kernel widens its BF16-rounded tile in its output
+    DMA), so there is no ``x.float()`` copy as in ``reduce_scatter``. The downcast after the sum stays.
+    """
+    assert x32.dtype == torch.float32, x32.dtype
+    return group.reduce_scatter(x32, dim=dim).to(out_dtype)

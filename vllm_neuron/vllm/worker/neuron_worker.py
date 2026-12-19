@@ -829,6 +829,9 @@ class NeuronWorker(WorkerBase):
             self.device = torch.device(f"neuron:{self.local_rank}")
 
         # Create model runner with vllm_config and device
+        from vllm_neuron.utils.prefill_pack import refuse_v2_runner
+
+        refuse_v2_runner(bool(self.vllm_config.use_v2_model_runner))
         if self.vllm_config.use_v2_model_runner:
             if self.vllm_config.is_mm_encoder_only:
                 from .neuron_mm_encoder_model_runner_v2 import (
@@ -2421,23 +2424,47 @@ class NeuronWorker(WorkerBase):
         # Sort descending. Decode cost grows with both batch_size and
         # ctx_bucket; tuple ordering captures both.
         targets = sorted(targets, reverse=True)
+        rows_on = spec_decode_enabled and self._rows_on()
         jobs: list[tuple] = []
         for batch_size, ctx_bucket in targets:
-            kwargs = self.model_runner._build_decode_synthetic_inputs(
-                batch_size,
-                256,
-                spec_decode_enabled=spec_decode_enabled,
-                ctx_bucket=ctx_bucket,
-                device=device,
-                compiled_graph_input=True,
-            )
-            jobs.append(
-                self._build_trace_job(
-                    kwargs,
-                    native_compile_only=native_compile_only,
-                    graph_type="decode",
+            if rows_on:
+                # VLLM_NEURON_DSPARK_ROWS: the verify graphs are the row graphs of the bucket (the same list the
+                # warmup runs); there is no bucket x (K + 1) graph. The plain graph is the no-spec job below.
+                for variant in self.model_runner._rows_variants(batch_size):
+                    if variant.target_rows is None:
+                        continue
+                    kwargs = self.model_runner._build_decode_synthetic_inputs(
+                        batch_size,
+                        256,
+                        spec_decode_enabled=True,
+                        ctx_bucket=ctx_bucket,
+                        device=device,
+                        compiled_graph_input=True,
+                        rows_graph=variant.target_rows,
+                    )
+                    jobs.append(
+                        self._build_trace_job(
+                            kwargs,
+                            native_compile_only=native_compile_only,
+                            graph_type="decode",
+                        )
+                    )
+            else:
+                kwargs = self.model_runner._build_decode_synthetic_inputs(
+                    batch_size,
+                    256,
+                    spec_decode_enabled=spec_decode_enabled,
+                    ctx_bucket=ctx_bucket,
+                    device=device,
+                    compiled_graph_input=True,
                 )
-            )
+                jobs.append(
+                    self._build_trace_job(
+                        kwargs,
+                        native_compile_only=native_compile_only,
+                        graph_type="decode",
+                    )
+                )
             if spec_decode_enabled:
                 # Target model decode WITHOUT spec decode — separate
                 # cache key, different decode_token_threshold.
@@ -2906,20 +2933,55 @@ class NeuronWorker(WorkerBase):
         args = []
         for bucket_size, kv_seg_size in sorted(prefill_buckets, reverse=True):
             inputs = runner._build_prefill_synthetic_inputs(bucket_size, kv_seg_size)
-            args.append((bucket_size, 1, inputs["attn_metadata"]))
+            # The request slots the warmup gives the drafter's prefill graph (more than one when prefill is packed).
+            args.append(
+                (bucket_size, runner._drafter_prefill_slots(), inputs["attn_metadata"], {})
+            )
+        args += self._drafter_decode_args(sorted(decode_targets, reverse=True))
+        warmup = runner.drafter.warmup
+        return [
+            (warmup, {"num_tokens": n, "num_reqs": r, "attn_metadata": m, **extra})
+            for n, r, m, extra in args
+        ]
+
+    def _rows_on(self) -> bool:
+        """Whether the verify step has a fixed row budget (VLLM_NEURON_DSPARK_ROWS) on a speculating server."""
+        runner = self.model_runner
+        return (
+            runner.drafter is not None
+            and runner.speculative_config is not None
+            and bool(runner._rows_graphs_cfg())
+        )
+
+    def _drafter_decode_args(
+        self, targets: list[tuple[int, int]]
+    ) -> list[tuple[int, int, dict, dict]]:
+        """The drafter's decode graphs of each (batch, context) target as ``(num_tokens, num_reqs, attn_metadata,
+        extra keyword arguments)``: what the warmup runs. Without the row budget one graph of ``batch x (K + 1)``
+        tokens; with it the graphs of ``runner._rows_variants`` (the warmup's own list)."""
+        runner = self.model_runner
+        rows_on = self._rows_on()
         # Each request carries the bonus token plus the speculative tokens.
         tokens_per_req = 1 + runner.speculative_config.num_speculative_tokens
-        for batch_size, ctx_bucket in sorted(decode_targets, reverse=True):
+        out = []
+        for batch_size, ctx_bucket in targets:
+            if rows_on:
+                for variant in runner._rows_variants(batch_size):
+                    out.append(
+                        (
+                            variant.draft_tokens,
+                            batch_size,
+                            runner._rows_draft_metadata(variant, batch_size, ctx_bucket),
+                            {"spec_rows": variant.spec_rows},
+                        )
+                    )
+                continue
             num_tokens = batch_size * tokens_per_req
             attn_metadata = runner._build_warmup_attention_metadata(
                 num_tokens=num_tokens, num_reqs=batch_size, ctx_bucket=ctx_bucket
             )
-            args.append((num_tokens, batch_size, attn_metadata))
-        warmup = runner.drafter.warmup
-        return [
-            (warmup, {"num_tokens": n, "num_reqs": r, "attn_metadata": m})
-            for n, r, m in args
-        ]
+            out.append((num_tokens, batch_size, attn_metadata, {}))
+        return out
 
     def _build_v2_draft_trace_jobs(
         self,
@@ -2979,7 +3041,7 @@ class NeuronWorker(WorkerBase):
             )
             self.model_runner.drafter.graph_extract(
                 num_tokens=bucket_size,
-                num_reqs=1,
+                num_reqs=self.model_runner._drafter_prefill_slots(),
                 attn_metadata=kwargs["attn_metadata"],
             )
 
@@ -3111,6 +3173,12 @@ class NeuronWorker(WorkerBase):
         if decode_ctx_buckets is None:
             return [(b, max_model_len) for b in num_seqs_buckets]
 
+        grid = getattr(self.model_runner.neuron_config, "decode_grid_buckets", None)
+        if grid:
+            # Only the named pairs are built and loaded (see resolve_decode_ctx for
+            # the pair a step runs when its own is not named).
+            return [(b, s) for b, s in grid]
+
         ctx_buckets_with_fallback = list(decode_ctx_buckets) + [max_model_len]
         return [(b, s) for b in num_seqs_buckets for s in ctx_buckets_with_fallback]
 
@@ -3168,19 +3236,15 @@ class NeuronWorker(WorkerBase):
                 "_extract_decode_drafter_graphs called without a drafter "
                 "attached; gate the call on self.model_runner.drafter."
             )
-        num_spec_tokens = runner.speculative_config.num_speculative_tokens
-        for batch_size, ctx_bucket in targets:
-            draft_num_tokens = batch_size * (1 + num_spec_tokens)
-            draft_attn_metadata = runner._build_warmup_attention_metadata(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                ctx_bucket=ctx_bucket,
-            )
-            logger.info("Capturing EAGLE3 decode graphs for batch size: %d", batch_size)
+        for num_tokens, num_reqs, attn_metadata, extra in self._drafter_decode_args(
+            targets
+        ):
+            logger.info("Capturing EAGLE3 decode graphs for batch size: %d", num_reqs)
             runner.drafter.graph_extract(
-                num_tokens=draft_num_tokens,
-                num_reqs=batch_size,
-                attn_metadata=draft_attn_metadata,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                attn_metadata=attn_metadata,
+                **extra,
             )
 
     def _warmup_decode(self) -> None:

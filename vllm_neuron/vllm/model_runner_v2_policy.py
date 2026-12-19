@@ -729,6 +729,9 @@ def get_neuron_model_runner_v2_policy(
     ):
         unsupported.append("malformed neuron_config")
     neuron_cfg = _neuron_config_dict(vllm_config)
+    if neuron_cfg.get("decode_grid_buckets") is not None:
+        # Only the V1 runner maps a step to a named (batch, ctx) graph.
+        unsupported.append("decode graph grid (decode_grid_buckets)")
     if neuron_cfg.get("decode_context_length_buckets") is not None:
         # The V2 runner serves decode context-length bucketing, also with
         # speculative decoding. It does not agree on the bucket across

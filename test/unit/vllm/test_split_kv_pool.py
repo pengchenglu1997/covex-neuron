@@ -536,10 +536,15 @@ def test_pool_must_hold_one_max_length_sequence():
 
 
 # ------------------------------------------------------------------ refusals
+def other_connector():
+    """A KV transfer config of a connector the split pool does not cover (NIXL)."""
+    return SimpleNamespace(kv_connector="NixlConnector", kv_connector_extra_config={})
+
+
 @pytest.mark.parametrize(
     "overrides, match",
     [
-        ({"kv_transfer_config": object()}, "KV connector"),
+        ({"kv_transfer_config": other_connector()}, "CPU offloading connector"),
         ({"use_v2_model_runner": True}, "Model Runner V1"),
         ({"speculative_config": object()}, "speculative"),
     ],
@@ -564,12 +569,12 @@ def test_platform_hook(monkeypatch):
     from vllm_neuron.vllm.platform import NeuronPlatform
 
     NeuronPlatform._validate_split_kv_pool(
-        vllm_config_for_split(kv_transfer_config=object())
+        vllm_config_for_split(kv_transfer_config=other_connector())
     )  # flag off: no-op
     monkeypatch.setenv("VLLM_NEURON_KV_SPLIT_POOL", "1")
-    with pytest.raises(ValueError, match="KV connector"):
+    with pytest.raises(ValueError, match="CPU offloading connector"):
         NeuronPlatform._validate_split_kv_pool(
-            vllm_config_for_split(kv_transfer_config=object())
+            vllm_config_for_split(kv_transfer_config=other_connector())
         )
     NeuronPlatform._validate_split_kv_pool(vllm_config_for_split())
 
@@ -598,17 +603,10 @@ def test_bad_sliding_blocks_env(monkeypatch):
     assert vllm_neuron_envs.VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS == 4600
 
 
-def test_offload_connector_and_v2_runner_refuse_the_split_config():
-    from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
-        NeuronOffloadingConnectorWorker,
-    )
+def test_v2_runner_refuses_the_split_config():
     from vllm_neuron.vllm.worker.neuron_model_runner_v2 import NeuronModelRunnerV2
 
     cfg = split_config()
-    with pytest.raises(RuntimeError, match="does not support the split KV pool"):
-        NeuronOffloadingConnectorWorker.register_kv_caches(
-            SimpleNamespace(kv_cache_config=cfg), {}
-        )
     with pytest.raises(RuntimeError, match="only on Neuron Model Runner V1"):
         NeuronModelRunnerV2.initialize_kv_cache(SimpleNamespace(), cfg)
 
@@ -740,8 +738,28 @@ def test_runner_writes_stay_in_their_pool(monkeypatch):
 def test_runner_refuses_a_connector_with_the_split_config(monkeypatch):
     monkeypatch.setattr(nmr, "has_kv_transfer_group", lambda: True)
     runner = skip_mod.init_runner(monkeypatch)
-    with pytest.raises(RuntimeError, match="does not support a KV connector"):
+    runner.vllm_config.kv_transfer_config = other_connector()
+    with pytest.raises(RuntimeError, match="CPU offloading connector"):
         runner.initialize_kv_cache(small_split_config())
+
+
+def test_runner_accepts_the_covered_connector_with_the_split_config(monkeypatch):
+    """The CPU offloading connector is covered: the split binding goes through (no connector is started here)."""
+    monkeypatch.setattr(nmr, "has_kv_transfer_group", lambda: True)
+    runner = skip_mod.init_runner(monkeypatch)
+    runner.vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector=sp.SPLIT_POOL_CONNECTOR, kv_connector_extra_config={}
+    )
+    runner.vllm_config.parallel_config.decode_context_parallel_size = DCP
+    registered = []
+    monkeypatch.setattr(
+        nmr,
+        "get_kv_transfer_group",
+        lambda: SimpleNamespace(register_kv_caches=registered.append),
+    )
+    caches = runner.initialize_kv_cache(small_split_config())
+    assert caches["layers.3.self_attn"][0].shape[0] == SMALL_IDS - SMALL_S
+    assert len(registered) == 1 and set(registered[0]) >= set(caches)
 
 
 def test_runner_stock_config_keeps_the_old_binding(monkeypatch):
@@ -876,7 +894,7 @@ def test_ergo_attention_writes_through_a_two_dtype_tiny_model(monkeypatch):
 def scheduler_stub(kv):
     from vllm_neuron.vllm.core.scheduler import NeuronScheduler
 
-    stub = SimpleNamespace(kv_cache_manager=kv)
+    stub = SimpleNamespace(kv_cache_manager=kv, waiting_order="fcfs")
     stub._free_kv_blocks = lambda: NeuronScheduler._free_kv_blocks(stub)
     stub._note_prefill_refusal = lambda *a: NeuronScheduler._note_prefill_refusal(
         stub, *a
@@ -946,3 +964,16 @@ def test_scheduler_without_the_split_has_one_pool():
     assert scheduler_stub(kv)._free_kv_blocks() == (
         kv.block_pool.get_num_free_blocks(),
     )
+
+
+# ------------------------------------------------- DCP interleave next to a connector
+def test_connector_interleave_check_accepts_the_default_only_with_the_split_pool():
+    """The runner is built before the worker defaults the interleave; the split pool cannot set it explicitly."""
+    check = nmr.check_dcp_interleave_with_connector
+    check(32, 32, False)  # explicit and equal: always fine
+    check(32, 32, True)
+    check(1, 32, True)  # the upstream default, split pool: the worker sets it to the block size later
+    with pytest.raises(AssertionError, match="requires --cp-kv-cache-interleave-size=32"):
+        check(1, 32, False)  # flag off: the strict check, as before
+    with pytest.raises(AssertionError, match="requires --cp-kv-cache-interleave-size=32"):
+        check(16, 32, True)  # another explicit value is still refused

@@ -141,6 +141,13 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   `2 x 5 x (max-num-seqs + 1) x (window + 8) x 128 x 2` bytes plus 4 bytes per position: about 347 MB at window 4096 with
   `--max-num-seqs 32`, about 2.77 GB at 32768. The ring and the drafter's fused context K/V weight (about 21 MB per core)
   are counted as drafter buffers, so vLLM sizes its KV cache without them; the server logs the ring's bytes per core.
+- **Split ring:** at TP 64 each of the 8 KV heads is replicated on 8 ranks, and so is its whole ring.
+  `VLLM_NEURON_DSPARK_GROUP_RING=1` gives slot `s` to replica `s % 8` only. That rank computes the attention of all 8 query
+  heads of its KV head for the requests it holds (at most `ceil(max-num-seqs / 8)` rows a step), and the sum over the ranks
+  that already follows the output projection gives the rows to everybody, so no collective is added. Ring per core at
+  window 32768 and `--max-num-seqs 32`: about 420 MB instead of 2.77 GB, for 147 MB more drafter weights (the query and
+  output projections of 7 more heads). Same attention on the same BF16 ring; the partial sums of the output projection are
+  grouped differently, so drafts can differ in the last bit and the accepted tokens do not. Not run on a device yet.
 - **Ring attention kernel:** `VLLM_NEURON_DSPARK_RING_KERNEL=1` replaces the drafter's torch read of the ring (it gathers
   each request's whole ring, upcasts it to FP32 and builds the full score matrix) with an NKI kernel
   (`vllm_neuron/functional/attention/ring_attention.py`) that reads the ring in place, 512 positions at a time, with an
@@ -174,6 +181,42 @@ The start-up log shows `DSpark: K=<drafts> drafts per step, window <w>, <slots> 
   `tools/k01_verify_gate.py`: `record` against a rows server and a block server, then `compare` (token-exact outputs
   except at near-ties, and a per-token time limit at the shortest and longest context). `rows` stays the default until
   that gate has passed on a device.
+
+- **Why a verify step can cost ten plain steps (from the code, not measured):** a verify step is the decode graph with
+  `K + 1` tokens per request, padded to the next `num_seqs_buckets` entry, so its rows are `bucket x (K + 1)` whatever
+  the number of live requests. With one bucket of 24 and K = 7, one request runs 192 rows: more than 128 rows leaves the
+  busy-expert decode kernel for the prefill MoE kernel on every MoE layer, and the 16 global layers run 3 attention
+  calls over a mask of 192 rows. The default bucket list (powers of two) does not have this problem. Two switches keep
+  the step small: `VLLM_NEURON_DSPARK_VERIFY_BUCKETS=1` (small buckets of 8, 16, 32 and 64 rows) and
+  `VLLM_NEURON_DSPARK_K_TABLE` (a smaller K for a server that runs more requests, so its full step stays at 128 rows or
+  fewer). K is fixed for the server: a per-step K would need a verify graph and a drafter graph for each K, and the
+  drafter's inputs are shaped by K. `VLLM_NEURON_DSPARK_ROWS` gives each request its own draft count inside a fixed
+  K instead (below).
+- **Draft length per request under a row budget (`VLLM_NEURON_DSPARK_ROWS`, off by default):** the verify step gets a
+  fixed number of rows, one graph for each listed count (for example `32,64,128`, at most 128, the rows the decode MoE
+  path serves). Each step the scheduler shares the rows among the running requests: the same number of drafts for each
+  while they fit; when they do not, the requests whose last block was accepted whole come first, then the ones that had no
+  block yet, then the one drafted longest ago, and a request left without drafts decodes plain in the same step. The
+  rows of a step are the live requests' rows, one row for each padding slot of the request bucket, and padding; the step
+  takes the smallest listed graph that holds them, and the warm-up compiles every (request bucket, graph) pair a step
+  can reach. When no request would get a draft (more requests than rows), the step is the plain decode step, and in such
+  a bucket the drafter also runs after the plain step, so speculation continues once requests leave. The drafter keeps
+  its fixed K (drafts the scheduler cuts are dropped, there is no drafter graph for each K), and the server keeps K at
+  the checkpoint's value whatever `--max-num-seqs`. It replaces `VLLM_NEURON_DSPARK_K_TABLE` (the two are refused
+  together) and needs synchronous scheduling, no data parallelism, the V1 model runner and no synthetic acceptance.
+  Global layers read each row as a one-token row of its request, as for DCP verify; the sliding-window layers write
+  the rows' K (norm, then rotation) and V first and then do the same, so the two layer kinds give the answer of
+  token-by-token decode. The row list is part of the compile-cache key while the switch is on.
+- **With host KV offloading (CPU offloading connector, DCP, sync copy mode):** DSpark and the offloading connector can run
+  together. The explicit `xfer_mode: async` stays refused with speculative decoding, and so do the other speculative
+  methods; the split pool (`VLLM_NEURON_KV_SPLIT_POOL`) refuses speculative decoding unless `VLLM_NEURON_DSPARK_STACK=1`
+  (DSpark only). The connector copies only
+  the paged KV of confirmed full blocks: the draft ring is not in the paged cache, and the rows of rejected drafts sit
+  above the confirmed length, where no block has a key. `test/unit/vllm/test_offloading_dcp_spec.py` runs vLLM's scheduler
+  and the real host manager with drafts that are rejected, and checks that no stored chunk covers a rejected draft, that a
+  speculative run stores what a plain run stores, and that a replay after an eviction hits as it does without drafts.
+  Not run on a device. A request that starts from a host hit has no draft context for the cached prefix, so fewer drafts
+  are accepted until new tokens fill the window.
 
 ### Synthetic acceptance length (throughput runs only)
 
@@ -219,20 +262,75 @@ check output: accepted drafts need not match the target, so the generated text i
 | `VLLM_NEURON_ERGO_SHARD_CACHE` | unset | Directory for a per-rank cache of the converted weights, keyed by checkpoint and expert FP8 format; later starts skip the MXFP4 conversion (a cache written before `VLLM_NEURON_ERGO_EXPERT_FP8` existed is not read) |
 | `VLLM_NEURON_ERGO_NUM_LAYERS` | unset | `N` builds and loads only the first N decoder layers (same layer pattern: N=4 has three sliding-window layers and one global layer, one dense and three MoE), then the final norm and LM head. For a bring-up server that starts in minutes with the real weights, a small KV pool and the same code path. Later layers are never read. Output is not that of the full model; never use it for results. Must be set in the environment of every vLLM process; the shard cache is keyed by layer count |
 | `VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY` | `0` | `1` makes the last built layer stop after its attention block (its MLP is skipped), so with `VLLM_NEURON_ERGO_NUM_LAYERS` the logits read the hidden state at any attention or layer output. For the layer trace below; output is not that of the full model |
-| `VLLM_NEURON_ERGO_VERIFY_ATTN` | `rows` | `block`: a DSpark verify block runs on the DCP global layers as requests of `K + 1` query tokens (one KV read and merge per request) instead of `K + 1` one-token rows; needs DCP >= 4 and `K + 1` <= 8, else rows. Changes the decode graph (recompile). Not yet run on a device |
+| `VLLM_NEURON_ERGO_VERIFY_ATTN` | `rows` | `block`: a DSpark verify block runs on the DCP global layers as requests of `K + 1` query tokens (one KV read and merge per request) instead of `K + 1` one-token rows; needs DCP >= 4 and `K + 1` <= 8, else rows. Changes the decode graph (recompile); `block` is part of the compile-cache fingerprint (`model_switches`), so a package built with `rows` is not restored. Not yet run on a device |
+| `VLLM_NEURON_ERGO_FP8_PREFILL_BF16` | `1` | With an FP8 global KV cache, prefill converts the cache to a BF16 standard-layout copy and runs the BF16 attention kernel (FP8 to BF16 is exact; the scale divides only when it is not 1). `0` restores the kernel's read of the packed FP8 layout, which gave a wrong first token for prompts past 256 tokens on 2026-12-13. In the compile-cache fingerprint (`model_switches`) while off |
 | `VLLM_NEURON_ERGO_FP8_PREFILL_GATHER` | `0` | With FP8 global KV and the BF16 prefill copy, convert only the blocks of the request's block table (`index_select`, table remapped) instead of the whole per-core pool each layer and chunk; same output, no device timing yet |
+| `VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE` | `0` | `1` sums the routed and the shared expert output of a prefill chunk in two reduce-scatters instead of joining the two tensors for one; same values; saves the copy into the joined tensor. No device timing yet |
+| `VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE` | `0` | `1` transposes the hidden states of the prefill QKV projection on the tensor engine (the library kernel's `load_input_with_DMA_transpose=False`) instead of by DMA. In a 5-layer trn2 compile of a 2,048-token chunk it takes 5,120 of 16,135 static DMA descriptors away. Whether the device memory of the DMA rings falls with them, and the time, are not measured yet |
+| `VLLM_NEURON_ERGO_OPROJ_FP32_OUT` | `0` | `1`: the prefill o_proj kernel writes its output as FP32 (the library kernel's `output_dtype`; it rounds the sum to BF16 and widens it in the output DMA) and the FP32 reduce-scatter takes it as it is, without the `x.float()` copy in front of it. Values are the same as the BF16 output upcast (CPU test and BIRSim, bit-equal). Only when the prefill reduce-scatter is FP32 (`VLLM_NEURON_ERGO_FP32_REDUCE` all or prefill) and TP > 1. In a 5-layer trn2 compile of a 2,048-token chunk the compiler's estimate falls by 0.18 ms per layer; the device writes twice the output bytes, so its time is not known yet |
+| `VLLM_NEURON_CP_SEG_MAX` | `0` | Largest segment, in tokens, of the context-parallel prefill attention kernel (`0`: the largest that divides the chunk). `1024` at a 2,048-token chunk takes 5,108 of 16,135 static DMA descriptors away in the same 5-layer compile; the kernel then goes over the prior context twice. Memory and time on a device not measured yet |
 | `VLLM_NEURON_ERGO_MOE_REFERENCE` | `0` | `1` runs the routed experts in plain torch instead of the NKI kernels, to check the kernels' accuracy (slow) |
 | `VLLM_NEURON_KV_SPLIT_POOL` | `0` | `1` splits the KV pool into an FP8 global pool and a BF16 sliding pool (see Split KV pool) |
 | `VLLM_NEURON_KV_SPLIT_SLIDING_BLOCKS` | `4600` | S, the block ids of the sliding pool, with the split |
 | `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` | `1` | Prefill chunks in flight, for the sizing rule and its warning |
 | `VLLM_NEURON_DSPARK_WINDOW` | unset (the checkpoint's `sliding_window`, 32768) | Attention window of the DSpark drafter in tokens, capped by the checkpoint's `sliding_window`; must be positive when set (4096 = the earlier reduced window); only with `--speculative-config` method `dspark` |
 | `VLLM_NEURON_DSPARK_RING_KERNEL` | `0` | `1` reads the drafter's KV ring with the NKI ring attention kernel instead of torch (same math; falls back to torch where the kernel cannot run); only with method `dspark` |
+| `VLLM_NEURON_DSPARK_GROUP_RING` | `0` | `1` splits the drafter's ring slots over the ranks that hold the same KV head instead of keeping every slot on each of them (see Split ring): ring memory and ring reads per core / 8 at TP 64. No effect when no KV head is replicated; only with method `dspark` |
+| `VLLM_NEURON_DSPARK_VERIFY_BUCKETS` | `0` | `1` adds the request buckets whose verify step has at most 64 rows (`bucket x (K + 1)`: 1, 2, 4, 8 at K = 7) to an explicit `num_seqs_buckets` list, so a step with few requests does not pad to the largest bucket. No list in the config: nothing changes (the defaults are powers of two). Each added bucket is more graphs to compile and load. Only with method `dspark` |
+| `VLLM_NEURON_DSPARK_ROWS` | unset (off) | Verify rows per step as a fixed list, one graph for each entry, for example `32,64,128` (ascending, each at most 128). The scheduler shares the rows among the running requests each step (equal while they fit, else the requests whose last block was accepted whole first); a request with no drafts decodes plain in the same step, and a step where no request gets a draft is the plain decode step. Replaces `VLLM_NEURON_DSPARK_K_TABLE`; needs synchronous scheduling, no data parallelism, the V1 runner, no synthetic acceptance. The list and K are part of the compile-cache key while it is on. Only with method `dspark` |
+| `VLLM_NEURON_DSPARK_K_TABLE` | unset (off) | Drafts per step from the server's `--max-num-seqs`: `default` (up to 8 requests K = 7, up to 32 K = 3, up to 64 K = 1) or your own pairs `max_running:K`, for example `8:7,32:3`. It lowers K, never raises it, and the server logs the change. One server per concurrency point; the verify graphs then have the table's size, and the resulting K is part of the compile-cache fingerprint while the table is on. Only with method `dspark` |
+| `VLLM_NEURON_DSPARK_STACK` | `0` | `1`: DSpark starts together with the split KV pool (`VLLM_NEURON_KV_SPLIT_POOL`, which means FP8 global KV with `--kv-cache-dtype-skip-layers sliding_window`) and with packed prefill (`VLLM_NEURON_PREFILL_PACK`); with it off both refuse speculative decoding at start. Every other speculative method keeps the refusal. The verify step, the drafter and the scheduler are the same code with it on and off; what it adds is the way through those two checks and one shape: with packed prefill the drafter's prefill graph takes one request slot per packed request, as the target's does. What the stack does with speculation: (1) rejected drafts are rolled back by the scheduler's `num_computed_tokens` alone, in both pools (their K/V sit above the confirmed length and the next tokens overwrite them), and only confirmed full blocks are stored to the host (`test/unit/vllm/test_offloading_split_pool_spec.py`); (2) a verify step runs as `K + 1` one-token rows per request, so `VLLM_NEURON_ERGO_DECODE_FLAT` and `VLLM_NEURON_ERGO_DECODE_EXACT` serve it: each row reads its request's pages up to its own length, from one table and one work list built per step; with `VLLM_NEURON_ERGO_VERIFY_ATTN=block` the verify block keeps the full-width mask and the start logs it; (3) in a packed prefill chunk every request's rows go to that request's slot of the drafter's ring (padding rows and empty request slots go to the scratch slot); (4) a prefix that came from the device cache or the host tier was not computed by the target in this run, so the ring holds nothing for it (the slot is cleared when a request takes it): the drafter drafts from the tokens computed after the prefix, so acceptance is lower until its window fills, and the target's verify keeps the output equal to plain decode. In the compile-cache fingerprint (`model_switches`) while on. Run on CPU only (`test_tiny_e2e_dspark_stack.py`: all of the stack at once, greedy output equal to the same engine without DSpark); not yet run on a device |
 | `VLLM_NEURON_SPEC_MAX_CONTEXT` | `0` (off) | Context length at which a batch stops speculating: when its longest sequence reaches it, the batch decodes one token per step |
 | `VLLM_NEURON_SPEC_STATS_EVERY` | `0` (off) | N > 0: every N speculative steps log the share of decode rows scheduled without drafts and the histogram of accepted drafts per row (0..K). It copies the rejection sampler's output to the host each step: for diagnosis, not for timed runs |
 | `VLLM_NEURON_SPEC_STEP_TIMING` | unset (off) | A path prefix: each worker appends one JSON line per model step to `<prefix>.<pid>.jsonl` with the step's time split in milliseconds (`gap`, `verify`, `sample`, `draft`, `ring_clear`, `host`, `total`; field meanings in `vllm_neuron/vllm/spec_decode/step_timing.py`). It waits for the device at the end of each timed part, so a step is a little slower: for diagnosis, not for timed runs |
-| `VLLM_NEURON_ERGO_FP32_REDUCE` | `all` | Accumulation dtype of the cross-chip TP/EP reductions (attention o_proj, dense layer, MoE routed + shared). `all`: FP32 in prefill reduce-scatters and decode all-reduces (the BF16 partial is cast up before the collective, the sum is cast back); `prefill`: FP32 in prefill only; `off`: BF16 collectives as before. FP32 sends twice the bytes ([src/reduce.py](src/reduce.py)) |
+| `VLLM_NEURON_HOST_TRACE` | unset (off) | A path prefix: the worker appends one JSON line per step to `<prefix>.<pid>.jsonl`: `gap_ms` (worker idle since the last step), `materialize_ms` (waiting for the last step's tokens on the host), `update_ms`, `prepare_ms`, `forward_ms` (launch), `other_ms`, `sample_ms`, `total_ms`, with `kind`, `rows`, `tokens` and, at the end of the line, the step's row and context fields: `graph_rows`, `padded_reqs`, `live_rows` (DSpark row layout; null without one), `n_running`, `ctx_max_tokens`, `local_slots_max`, `flash_rounds` (field meanings in `vllm_neuron/vllm/worker/host_step_trace.py`). It reads clocks only and never waits for the device, so timed runs can keep it on. The engine side of the same step (`schedule()` time, engine gap) is `VLLM_NEURON_STEP_TRACE`; both stamp `t` with `time.monotonic()`. Read by the V1 runner, which is the one Ergo runs on |
+| `VLLM_NEURON_INPUT_BATCH_CACHE` | `0` | The runner drops a request from its persistent batch on a step that does not schedule it, and adds it back later: with decode and prefill steps interleaved, that is every request of the other kind at each switch. Stock vLLM rebuilds the request's prompt row and block-table rows from Python lists each time (about 1.8 ms per request at 125,000 tokens). `1` keeps the numpy arrays from the first add and copies them (`vllm_neuron/vllm/worker/neuron_input_batch.py`); the rows written are equal to stock (`test/unit/vllm/test_input_batch_cache.py`). `0` builds the stock batch. Host only: no graph changes, no compile-cache effect |
+| `VLLM_NEURON_SPEC_PREP_CACHE` | `0` | A verify step rebuilds, on every step and for each of the four KV groups, a clone of the device block table (4 MB for each sliding-window group at 524,288 tokens), the trimmed decode table and the row-to-request tensor, and for each sliding-window group compares the whole 4 MB host table with the last one. `1` keeps what was built from a block-table upload for as long as that upload is the group's table (a new upload ends it), keeps the row-to-request tensor of each row layout it has seen (at most 256), decides the sliding-window table by the upload's version, and remaps the null block in two passes instead of three. Every tensor handed to the graph has the value, dtype, shape and stride of `0`, and each group still gets its own tensor objects (`vllm_neuron/vllm/worker/neuron_model_runner.py`, `test/unit/vllm/test_spec_prep_cache.py`). Host only: no graph input changes shape, no compile-cache effect. CPU numbers: `benchmarks/agentx/host_prep_verify.py` The upload of a changed table (12.6 MB a step) stays; see `VLLM_NEURON_SWA_TABLE_ON_DEMAND`. |
+| `VLLM_NEURON_SWA_TABLE_ON_DEMAND` | `0` | Each time a request gets a block, the whole block tables of the three sliding-window groups (4 MB each at 32 slots and 524,288 tokens) go to every core again, and a decode step reads only their window. `1` uploads a whole sliding-window table only for a prefill step; a decode step uploads the window (about 0.1 MB for all groups) and gets a constant in place of the whole table. Graph inputs keep their shapes, so no compile. Off by itself while async speculative decoding is on, because its position correction reads the whole table. CPU tests only, no device number yet |
+| `VLLM_NEURON_TAIL_TOKEN_IDS` | `0` | The base scheduler copies the whole token list (prompt and output) of every request the previous step did not schedule into the step's cached-request data: with decode and prefill steps interleaved, that is every request of the other kind at each switch (0.2 ms per request at 125,000 prompt tokens). The runner reads only the last `num_output_tokens` entries of that list, and only for a request that is not in its batch. `1` copies just that tail (same list for the runner, still a snapshot); `0` gives the full copy (`NeuronScheduler._make_cached_request_data`, `test/unit/core/test_scheduler_tail_token_ids.py`). Host only: no graph changes, no compile-cache effect |
+| `VLLM_NEURON_ERGO_FP32_REDUCE` | `all` | Accumulation dtype of the cross-chip TP/EP reductions (attention o_proj, dense layer, MoE routed + shared). `all`: FP32 in prefill reduce-scatters and decode all-reduces (a BF16 partial is cast up before the collective, the sum is cast back; the routed expert partial is FP32 already and is not rounded to BF16 on the way); `prefill`: FP32 in prefill only; `off`: BF16 collectives as before. FP32 sends twice the bytes ([src/reduce.py](src/reduce.py)) |
 | `VLLM_NEURON_ERGO_MOE_ROWS_KERNEL` | `0` | `1` runs the routed experts of a 33..256-row decode step in one NKI kernel call that reads each busy expert once (`src/kernels/moe_tkg_rows.py`); not yet run on a device |
 | `VLLM_NEURON_ERGO_MOE_COMPACT` | `0` | `1` runs the routed experts of a 33..256-row decode step on compacted rows: each local expert processes only the rows routed to it, 32 rows per kernel item (`src/kernels/moe_compact.py`, `src/kernels/moe_tkg_compact.py`); wins over `..._ROWS_KERNEL`; not yet run on a device |
+| `VLLM_NEURON_DECODE_OPT_LEVEL` | unset | `1`, `2` or `3` compiles only the plain decode graphs (every decode batch and context bucket) at that neuronx-cc `-O` level; prefill and every other graph keep the server's base level (`-O2` on the native route). Unset: the compiler arguments are unchanged. No effect when the server is started with `--optimization-level`. Any other value is refused at start. Needs its own empty NEFF cache directory (`TORCH_NEURONX_NEFF_CACHE_DIR`), never shared with a server at another level: the backend's source says the NEFF key covers graph and shapes, not the compiler flags, so an `-O2` NEFF in a shared directory may be served for the `-O3` decode graph or be overwritten by it (not settled from the installed code; the model logs a warning whenever the switch is on). With an empty directory prefill compiles again too. Compile time: 18 of the 19 trace jobs of a full server are decode graphs (6 batch sizes x 3 context buckets) and all of them change, so expect a cold compile (the 19-job parallel trace took about 2,365 to 2,411 s on a cold start of this model and about 746 to 786 s with a warm cache, at the base level); the compiler's own help says `-O3` can cost more compile time and memory, and an `-O3` compile of the largest decode graphs may fail. Not yet run on a device ([src/decode_opt.py](src/decode_opt.py)) |
+| `VLLM_NEURON_ERGO_EMBED_DTYPE` | `fp32` | Storage dtype of the vocabulary embedding table: `fp32` (the checkpoint's own dtype) or `bf16`. Both are allowed for the embedding by the precision policy; the LM head is BF16 either way. `bf16` rounds the checkpoint's FP32 values to BF16 once at load and stores the table in half the bytes (128 -> 64 MiB per rank at TP 64). The lookup is cast to FP32 before the embedding collective, so the sum over ranks and the stream into the layers are FP32 in both modes ("BF16 input, FP32 accumulation" holds without argument, and the collective sends the same bytes as before; the cost against a BF16 collective is at most 0.1 % of a prefill chunk by estimate, not measured). Changes the graphs (a new compile) and the output by the one rounding, so run the golden gate before serving with it. The converted-weight cache of the two modes is kept apart, and the switch is part of the compile-cache fingerprint (`model_switches`, present only while set), so a precompile package of the other mode is not restored. The DSpark drafter borrows this table and runs its own lookup in the table dtype, then casts to BF16 (`vllm_neuron/model/qwen3/dspark_model.py`): it gets the same BF16 values in both modes; acceptance not measured |
+| `VLLM_NEURON_PREFILL_TAIL_BUCKETS` | unset (off) | Comma separated row counts, e.g. `512,1024`, added to the prefill buckets next to the configured `2048`. The last, short chunk of a prompt (with host offload most requests come back with a short uncached tail) then runs in the smallest bucket that holds it, not padded to 2,048 rows. Each size must be below the largest bucket, a multiple of 128 and a multiple of the DCP stride (DCP size x block size = 256), else the start fails. The scheduler, the runner and the warm-up read one list, so each size gets its own prefill graph at start-up (about 180 MiB per rank each: run `hbm_headroom.py` before serving) and the compile-cache key changes. With `VLLM_NEURON_PREFILL_PACK` a step is filled with the pieces of several requests first, then padded to the smallest bucket that holds them |
+| `VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD` | `0` | `1`: the DSpark / DFlash draft takes the target's embedding and LM head before its own weights load, so the load does not allocate the two placeholder vocabulary tables (BF16, 128 MiB per rank at TP 64) that the alias frees later, after the KV pool was sized. The draft ends on the same tensors either way; no graph changes. `python3 contrib/models/ergo/tools/hbm_budget.py --fp32-audit` lists them with the FP32 tensors of the target |
+| `VLLM_NEURON_ERGO_HEAD_ROWS` | `0` | `1`: a prefill chunk split over the cores gathers only the rows it samples before the LM head (each core fills the rows of its own shard and zeros elsewhere, then one sum over cores of `[sampled rows, H]`), not an all-gather of the whole FP32 chunk followed by a row select. Used when the sampled rows are at most half the chunk; decode and other chunks keep the old path. The logits are identical: the sum adds one value to exact zeros. A chunk that samples nothing still runs the head on its padded positions (the graph shape is fixed). Changes the graph (a new compile); part of the compile-cache fingerprint (`model_switches`) while on. Not yet run on a device |
+| `VLLM_NEURON_ERGO_ROUTE_LOCAL` | `0` | `1`: a prefill MoE layer routes only its own token rows (router matmul, sigmoid, top-k) and all-gathers the weights and ids (`[rows, 2 * top_k]` FP32, one small collective), not every row on every core. Rows are routed independently and the dtypes are unchanged (FP32 logits from the BF16 gate, weights rounded to BF16 as before), so routing and layer output are identical; the router stays FP32 because the precision policy fixes the gate in BF16 and FP32 bias and offers no cheaper router dtype. The per-layer routing table build (`dense_routing`, `shard_select`, block mapping) is unchanged. Decode and the dense layer are untouched. Changes the graph; part of the compile-cache fingerprint while on. Not yet run on a device |
+| `VLLM_NEURON_ERGO_DECODE_FLAT` | `0` | `1`: plain decode compiles one graph per batch size for every context length, not one per (batch size, context bucket). The 16 global layers read a table as wide as `--max-model-len`; each row's own filled-slot count and owner flag go to the kernel, which builds the prior mask on the chip (before, it read a mask as wide as the bucket), and its flash loop runs only the tiles the longest row fills, not the whole table. The runner ignores `decode_context_length_buckets` while this is on, so the warm-up compiles one graph per `num_seqs_buckets` entry (6 instead of 18 at the usual config). Applies to one-token rows with DCP (plain decode, and a verify block run as rows); a verify block run as `block` keeps its own mask, and the sliding layers are unchanged. Works for BF16 and for FP8 global KV (plain and packed K). The loop stops at a tile edge, and the batch's longest row sets it: the kernel gives each of the two cores of an LNC 2 pair a half of the table and walks it in 8,192-slot tiles, so one step of the loop covers 16,384 slots, which is 131,072 tokens at DCP 8. A batch whose longest row has 100K tokens reads one such step, not the four of a 512K table; a short batch still reads one step (the 64K bucket read half of that), so short contexts may get no faster. The bound is applied only when the table is a multiple of 16,384 slots (65,536 at `--max-model-len 524288`). With the bound the kernel returns NaN for a call of 16 or more rows at DCP 8 (128 query rows; found in the simulator, pinned by a strict xfail), so a batch of 16 or 32 runs its attention in calls of 8 rows: the same answer, but the QKV and output weights are read once per call, so compare the batch-16 and batch-32 steps against the bucketed graphs on the first device run. Changes the graph (a new compile); part of the compile-cache fingerprint (`model_switches`) while on. Checked on the CPU simulator against a numpy reference and against the old call, and lowered in BIRSim; not yet run on a device |
+| `VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT` | `0` | `1`: prefill of the 16 global layers gathers the request's local KV blocks once into one flat buffer on each core and runs plain attention over it, each query row limited to the keys it may see (its own request, not later than the row), then merges the DCP partials; the segmented attention kernel is not used. A chunk may pack several requests (metadata `prefill_query_lens`; the runner sends several with `VLLM_NEURON_PREFILL_PACK`, else one), each with its own prior length, an empty prior, or a prior that ends inside a block. BF16 and FP8 global caches both work; an FP8 cache is read through a BF16 copy of the gathered blocks only (not the whole pool), whatever `VLLM_NEURON_ERGO_FP8_PREFILL_BF16` says. Query, K and V stay BF16 and the DCP merge reduces BF16 partials with FP32 accumulation, as the precision policy asks. Falls back to the segmented kernel when the buffer would exceed the kernel's 131,072 keys. Output matches the segmented path within BF16 rounding. Changes the graph; part of the compile-cache fingerprint (`model_switches`) while on. Not yet run on a device |
+| `VLLM_NEURON_PREFILL_PACK` | unset (off) | `2` to `8`: one prefill chunk carries the next pieces of up to that many requests, not one. The scheduler fills the 2,048-row budget with the requests that wait (the `hit_first` order picks them) and then takes the smallest bucket that holds all rows (with `VLLM_NEURON_PREFILL_TAIL_BUCKETS` a short group runs in a small bucket); a piece that the budget cuts ends on the DCP stride (256), so the next piece of that request starts there. The runner lays the rows one after another with the padding after the last request. Every prefill graph then takes that many request slots (empty slots have length 0), so one row bucket is one graph and no graph compiles while serving; the block tables, the per-request prior and length vectors (`prefill_prior_tokens`, `prefill_query_lens`) and the sampled rows (`VLLM_NEURON_ERGO_HEAD_ROWS` works, one row per slot) follow. The global layers read each request's own prior through the flat path; the sliding-window layers gather, for each request, only the blocks of its window and run the same kernel with a per-row key range, so a row never sees another request's keys. Needs `VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1` and DCP; the start fails otherwise, with speculative decoding (DSpark runs with it when `VLLM_NEURON_DSPARK_STACK=1`), structured outputs or multimodal inputs, and when the slots times the block-table width exceed the flat key buffer (131,072 keys per core: with 2 slots, a context of 524,288 tokens at DCP 8). Decode, the old path with the switch off and the offload connector (store and load per request) are unchanged. Changes the graphs; part of the compile-cache fingerprint (`model_switches`) while on. Not yet run on a device |
+| `VLLM_NEURON_ERGO_DECODE_EXACT` | `0` | `1` (needs `VLLM_NEURON_ERGO_DECODE_FLAT=1`; refuses to start without it): the 16 global layers of a flat decode step run our own attention kernel over each row's own pages, so a step costs what the rows' real contexts cost. The library kernel ends its loop in steps of 16,384 local slots (131,072 tokens at DCP 8), so a short context scans far more keys than it has, and a batch of 16 or 32 rows has to run in calls of 8. This kernel loops over a work list that is exact to 512 local slots per row (the graph builds it once per step from the block table and the filled slots, for plain decode), gathers only those pages from HBM, and returns this core's partial softmax (`o`, `m`, `l`) for the 8 gathered heads; the two cores of an LNC 2 pair take every other item of a row. The new token is added on the core that owns its slot, the partials are merged over the DCP group (BF16 input, FP32 accumulation, as the policy asks) and the output projection follows. QKV and the Q/K norm run in torch (a global layer has no RoPE). BF16 global KV and FP8 global KV (plain and packed K, cast to BF16 by the DMA) both work; the FP8 new token takes part after the same FP8 rounding it has in the cache. A batch of more than 32 rows (verify rows) runs in calls of 32 rows. A layer the kernel does not fit keeps the library call (page size not 16, 32, 64 or 128, head dimension not 128, a pool of 16M rows or more). Slots past a row's fill may hold any finite value (they are read, then masked); pages past the row's last filled page are never read. The two cores run the same number of rounds per row (the compiler puts a barrier at the end of the loop), so for an odd number of items one core's last round is fully masked. Changes the graph; part of the compile-cache fingerprint (`model_switches`) while on. Checked on the CPU simulator against a dense numpy attention and against the library flat call, and lowered in BIRSim; not yet run on a device, so the DMA cost of the gathers and the speed are unknown |
+| `VLLM_NEURON_ERGO_KV_WRITE_KERNEL` | `1` | The K write of a decode or DSpark verify step into a packed FP8 global pool is a kernel (`src/kernels/kv_write.py`) that changes the bound pool in place. Written as torch ops (`0`), the device compiler laid the whole K pool out again around the write and the graph held pool-sized copies. A verify step writes positions `2j` and `2j + 1` of one request together, which share a slot, so it makes two calls: even positions, then odd. Prefill keeps the torch write (its graphs hold no such copy). BF16 pools and unpacked FP8 pools are not affected. In the compile-cache fingerprint (`model_switches`) while off. Checked in the CPU simulator against the torch write, byte for byte, and compiled off-device for trn2; not yet run on a device |
+| `VLLM_NEURON_FP8_KV_CARRIER` | `uint8` | How the runner binds an FP8 global layer that shares a buffer with BF16 layers (see "FP8 KV cache"): `uint8` (a uint8 tensor over a second storage object of the same bytes; the model bitcasts it with a same-width view), `bf16` (the earlier BF16 carrier), `separate` (the FP8 layers' own uint8 allocation) or `separate_fp8` (the same allocation bound as FP8, no carrier). Another carrier is another dtype of the graph's cache inputs, so the value is in the compile-cache fingerprint (`model_switches`) while it is not `uint8`. Ignored with `VLLM_NEURON_KV_SPLIT_POOL=1` |
+| `VLLM_NEURON_CPU_COMPILE` | `0` | `1` compiles the graphs on a CPU instance for trn2 without a Neuron device (`docs/design/compilation/cpu_compilation.md`). Ergo reads it only to load the KV cache scales on the meta device in that mode; the graphs are the same, so it is not in the compile-cache fingerprint |
+
+`neuron_config` option `decode_grid_buckets` (default unset): the `[batch, context]` decode graphs to build, e.g.
+`[[1, 65536], [1, 262144], [1, 524288], ..., [32, 524288]]`. Unset, the server builds every `num_seqs_buckets` entry with
+every `decode_context_length_buckets` entry and `max_model_len`. With it, only the named pairs are compiled and loaded
+(each unneeded pair saves one decode graph in HBM). A step whose own pair is left out runs the next larger named context of
+the same batch bucket, so no step needs a graph that was not built. Needs `decode_context_length_buckets`; every batch
+bucket must name its `max_model_len` pair; the start fails on a pair that is not in the two bucket lists. The V1 runner
+only (a config with the option stays off the V2 runner). The pairs are part of the compile-cache key.
+
+### Host time between steps
+
+Where host time goes with decode and prefill steps interleaved at 64 requests of 125,000 tokens (block 16, chunk 2,048,
+DCP 8: 977 block ids per request and KV group), measured on a CPU, not on a device. Median of the steps of each kind, in
+milliseconds, with the switch off and on:
+
+| Part | Off | On | Switch |
+|---|---|---|---|
+| `schedule()`, prefill step | 3.15 | 0.20 | `VLLM_NEURON_TAIL_TOKEN_IDS` |
+| `schedule()`, decode step | 7.68 | 0.20 | `VLLM_NEURON_TAIL_TOKEN_IDS` |
+| `schedule()`, decode step, p90 | 14.72 | 0.29 | `VLLM_NEURON_TAIL_TOKEN_IDS` |
+| Runner: re-add of 64 evicted requests (one prefill/decode switch) | 111.2 | 2.3 | `VLLM_NEURON_INPUT_BATCH_CACHE` |
+
+Reproduce with `benchmarks/agentx/host_gap_scheduler.py` and `benchmarks/agentx/host_gap_batch.py`. Not changed and still
+there: building the request (prompt block hashing, SHA-256) costs about 13 ms per 125,000-token prompt in the engine
+process, before any step; and the runner waits for the last step's tokens on the host when the batch changes (a prefill/decode switch), unless the
+in-graph input reorder is usable; `VLLM_NEURON_HOST_TRACE` shows that wait as `materialize_ms`. Both need a device run to
+judge.
 
 ### Layer trace: where two runs first differ
 
@@ -294,6 +392,14 @@ tables can cost more; treat a margin under 0.5 GiB as tight. `hbm_headroom.py` r
 and exits 1 when the fullest logical core has under 0.5 GiB free, a request fails, or the log shows an allocation error.
 Update the calibration file when a new start prints a memory table.
 
+The calibration file keeps one profile per build. `--profile NAME` selects one; without it the tool uses `bf16` (the
+build of 2026-12-12) or `dspark`, as before. `--profile bf16-ec27f42` is fitted on one start of the build at ec27f42
+(BF16 KV, 32 slots, MEM 0.82, 19 graphs): its model code is 685 MiB smaller, everything else the same, and it adds the
+growth measured from "ready" to the largest shapes (0.317 GiB). One start fixes the total at 19 graphs and at
+MEM 0.82 only: other graph counts are priced on the safe side (the output says so), and MEM moves the KV pool, which
+the tool computes exactly, while every other term stays at its measured size, which no second start has tested.
+The 0.5 GiB margin gate is unchanged.
+
 ### FP8 KV cache
 
 FP8 KV has not been run on Trainium with Ergo; the tested configuration is BF16 (`--kv-cache-dtype auto`). The factory
@@ -301,7 +407,8 @@ accepts FP8 only on the global layers, with the sliding-window layers kept in BF
 `--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window` together with `"fp8_packed_kv": true` in
 `neuron_config`. It refuses FP8 on all layers (no `--kv-cache-dtype-skip-layers sliding_window`) and FP8 without
 `fp8_packed_kv`. With DCP the platform also refuses this flag with `--distributed-executor-backend uni`, with an explicit
-`--cp-kv-cache-interleave-size`, with Model Runner V2 and with speculative decoding.
+`--cp-kv-cache-interleave-size`, with Model Runner V2 and with speculative decoding (DSpark runs with it when
+`VLLM_NEURON_DSPARK_STACK=1`).
 
 The FP8 global layers and the BF16 sliding layers use the same bytes of one buffer, and a compiled graph may not take
 two mutated inputs of different dtypes over one storage object. The runner therefore binds each FP8 layer as a `uint8`
@@ -387,16 +494,88 @@ code path is the one described above) the pool is split instead, and no two laye
   `VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS` to that number and raise S by 867 each, taking the ids from G.
   The log warns when S is below the rule, and the server refuses to start if one maximum-length sequence does not fit
   either pool.
-- **Refused:** the offload connector, Model Runner V2, speculative decoding, the stacked GK KV layout, non-FP8 KV,
-  and FP8 without `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `evict_blocks` and
-  `take_events` act on the global pool only; both exist for connectors, which are refused.
+- **With host KV offloading:** the CPU offloading connector works with the split pool (no new switch: set
+  `VLLM_NEURON_KV_SPLIT_POOL=1` and the offloading connector as usual). Both pools number their blocks from 0, so
+  the connector names a sliding block `id + G` and a global block by its id; each rank turns the ids back before it
+  copies, and a sliding group handed an id below G is refused. A host chunk is one block of one group, 128 KiB per
+  rank in either pool, and the host regions of the two pools share memory, so the host tier is no larger than
+  without the split. `evict_blocks` and the quarantine of blocks of a failed load take the same ids and act on the
+  right pool. Covered: sync copy mode (with or without `batched_copy`), DCP above 1, one block per chunk.
+  Refused at start-up: async copy mode, DCP 1, `blocks_per_chunk` above 1, `canonical_layout`, and any other connector.
+  Leave `--cp-kv-cache-interleave-size` unset (the FP8 skip layers require it): with the split pool the runner accepts
+  the default next to the connector, and the worker sets it to the block size.
+- **Refused:** a connector other than the CPU offloading one (and the offloading cases above), Model Runner V2,
+  speculative decoding (except DSpark with `VLLM_NEURON_DSPARK_STACK=1`), the stacked GK KV layout, non-FP8 KV, and FP8 without
+  `--kv-cache-dtype-skip-layers sliding_window`. The prefix cache works across both pools. `take_events` reports the
+  global pool only.
 - **Compile cache:** the sliding id count is part of the compile-cache key when the flag is on, so a new S compiles
   again; with the flag off the keys are unchanged.
+
+What CPU tests show with offloading (`test/unit/vllm/test_offloading_split_pool.py`, and `test_tiny_e2e_split_offload.py`
+with `ERGO_E2E_SPLIT_OFFLOAD=1`): a store and a load of both pools are byte exact, equal ids in the two pools never
+mix, reset and eviction act on the right pool, a failed load is computed again, and a prompt served from the host tier
+gives the tokens of the cold run. Not shown: a run on the device.
+
+Packed prefill in the real engine (`test/unit/test_tiny_e2e_prefill_pack.py`, run with `ERGO_E2E_PREFILL_PACK=1` and
+`-m slow`): the tiny checkpoint, split FP8 pool, sync offload with batched copies, tail buckets, head rows, local routing,
+flat and exact decode, `hit_first` and the two host-time switches, all on. Prompts of different lengths go in several at
+once (one shorter than the tail bucket, one longer than a chunk, one sharing a prefix in HBM, some served from the host
+after eviction) and the tokens are compared with the same prompts sent one at a time without packing. It also checks that
+a chunk held pieces of more than one request, that the tail bucket and the full chunk were both used, and that every
+model-call shape served was already seen in the warm-up. `ERGO_E2E_PREFILL_PACK_ASYNC=0` or `1` picks one scheduling
+arm (default both; the async arm compares tokens only). The experts of this checkpoint are copies of one, so a router
+tie that flips under rounding does not change the output; the rest of the compare allows a token flip only where the
+top two logits of the unpacked run are within the measured logit noise. Not shown: a run on the device.
 
 What CPU tests show (`test/unit/vllm/test_split_kv_pool.py`): the config layout and bytes, admission numbers on the real
 KV cache manager, exhaustion and preemption, prefix hits, the runner binding (16 FP8 plus 16 BF16 buffers, one dtype per
 storage, disjoint ranges), and that a compiled graph with 16 FP8 plus 16 BF16 mutable inputs is accepted. What they do
 not show: the neuronx-cc compile of the new shapes, the HBM left at the chosen memory fraction, and speed.
+
+### Admission that keeps prefixes alive (`waiting_order=hit_first`)
+
+Off by default (`waiting_order=fcfs`). It is a scheduler option only: no compiled graph changes, so no compile-cache
+key. Set it in `neuron_config`, with `VLLM_NEURON_WAITING_ORDER=hit_first`, or live in the scheduler control file
+(`VLLM_NEURON_SCHEDULER_CONTROL_FILE`, line `waiting_order=hit_first`).
+
+When a new prefill may start, the waiting requests that have not started are put in this order:
+
+- Deepest cached prefix first. Both tiers count: the HBM prefix hit plus the host-tier hit past it (`peek_host_hit`).
+  Equal depth: arrival order.
+- `waiting_order_age_s` > 0 (existing option): a request that has waited that long goes before the others, and the aged
+  requests keep the hit order among themselves. One that has waited twice as long goes first of all, oldest first, so a
+  stream of later hits cannot hold a cold request back for ever.
+- `waiting_skip_s` (new, default 600; `VLLM_NEURON_WAITING_SKIP_S`): if the KV cache has too few free blocks for the
+  first request in the order, the next steps try the others, and the refused one is passed. After it has waited
+  `waiting_skip_s` seconds nothing passes it: the prefill waits for blocks, as before. 0 means it is never passed.
+
+The cached blocks of the request that starts next, and of the refused ones that others may pass, are moved to the
+most-recently-used end of the free queue when the queue or the cache changes (for the same requests at most once a
+second), so LRU eviction takes other blocks first. Their host-tier chunks are marked recently used in the same way. Nothing is held and the free count does not
+change. Host chunks that a load has begun are already held by the host manager until the load ends.
+
+A request's prefix lookup is kept until the cache contents change (a block is cached or evicted, the prefix cache is
+reset, or a host chunk is stored or evicted), and then for 5 s at most: a loaded server changes its cache on nearly
+every step, and one lookup walks all block hashes of the prompt. A request that has just arrived is looked up at once.
+
+CPU tests: `test/unit/core/test_scheduler_hit_first.py` (real scheduler and KV cache manager) and the host-tier tests
+at the end of `test/unit/vllm/test_offloading_dcp_scheduler.py`. Not shown by them: the effect on TTFT on a device.
+
+### Nearly cached requests between the chunks of a long prompt (`prefill_pass_tokens`)
+
+Off by default (0). Set it in `neuron_config`, with `VLLM_NEURON_PREFILL_PASS_TOKENS`, or live in the scheduler control
+file. A scheduler option only: no compiled graph changes.
+
+One prompt is prefilled at a time, so a prompt with hundreds of thousands of uncached tokens holds every prefill chunk for
+minutes, and a request that has one chunk left to compute waits behind it. With `prefill_pass_tokens=N` a waiting request
+with at most N uncached prompt tokens (prefix hits in HBM and in the host tier both count as cached) starts while the long
+prompt is in progress. A batch still holds one prefill. The long prompt then gets as many chunks as it gave up before the
+next request may pass, so it keeps at least half of the chunks. A request with a host-tier hit passes in two parts: its load
+starts between two chunks, with nothing to compute, and its last chunk runs once the load is done. Decode turns are unchanged. Nothing passes when no seat is
+free, or when the free KV blocks would not hold both the request and the rest of the long prompt.
+
+CPU tests: `test/unit/core/test_scheduler_prefill_pass.py` (real scheduler and KV cache manager) and, through the engine,
+`test/unit/test_tiny_e2e_prefill_pass.py`. Not shown by them: the effect on TTFT on a device.
 
 ## Compatibility Matrix
 

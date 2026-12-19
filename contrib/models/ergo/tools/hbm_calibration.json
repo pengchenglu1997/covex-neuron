@@ -23,6 +23,21 @@
       "prefill_graphs": 2,
       "fit_from": ["dspark-0.80-6b", "dspark-0.78-6b"],
       "note": "graph_mib = mean of (non-tensor - scratch) / graphs loaded over the two failure tables (146.6 and 154.7). extra_tensors_mib = measured tensors minus (accounted weights + KV pool); -122 is the drafter's embedding and head sharing the target's tables (-128) plus about 6 of runtime tensors. Three graphs per decode target (verify, plain decode, drafter) and two prefill graphs."
+    },
+    "bf16-ec27f42": {
+      "graph_mib": 93.0,
+      "scratch_mib": 576.0,
+      "rings_mib": 42.28,
+      "extra_tensors_mib": 44.3,
+      "serving_growth_mib": 325.0,
+      "graphs_per_decode_target": 1,
+      "prefill_graphs": 1,
+      "fitted_graphs": 19,
+      "fitted_kv": "bf16",
+      "fitted_spec": false,
+      "error_margin_gib": 0.1,
+      "fit_from": ["bf16-ec27f42-0.82"],
+      "note": "Fitted on ONE start: build ec27f42, BF16 KV, 32 slots, buckets 1..32, context targets 64K and 256K, MEM 0.82, 19 graphs. neuron-monitor at ready, fullest core (MiB): constants 214.4, model code 1578.6, shared scratchpad 576.0, runtime 16.3, tensors 20196.6 = 22.053 GiB. The 12-12 build (e561879) had the same figures except model code 2264.0 (685.4 MiB more). One start cannot split the model code into graphs and rings, so rings_mib (42.28) is only the remainder of 19 * graph_mib (the 12-12 per-graph figure, an upper bound here) under the measured total; the total is exact at 19 graphs, more graphs are priced at graph_mib, fewer get no credit. extra_tensors_mib = tensors at ready minus (weights + KV pool). serving_growth_mib = driver peak counter after the largest shapes (22.370 GiB) minus neuron-monitor at ready (22.053 GiB): two different readers, one start, assumed independent of MEM (not tested). error_margin_gib is the size of the two known misses of this model on the 12-12 build (0.094 GiB total at ready, of which 0.087 tensors), not a confidence interval: this build has no second point."
     }
   },
   "runs": [
@@ -155,6 +170,30 @@
       "outcome": "served",
       "expect_fit": true,
       "outcome_note": "Served a full gate run with FP8 global-layer KV and separate carriers."
+    },
+    {
+      "label": "bf16-ec27f42-0.82",
+      "date": "2026-12-15",
+      "profile": "bf16-ec27f42",
+      "mem": 0.82,
+      "num_seqs_buckets": [1, 2, 4, 8, 16, 32],
+      "decode_context_length_buckets": [65536, 262144],
+      "max_model_len": 524288,
+      "max_num_seqs": 32,
+      "kv": "bf16",
+      "measured": {
+        "weights_gib": 16.98,
+        "kv_budget_gib": 2.70,
+        "kv_tokens": 2332374,
+        "tensors_gib": 19.723,
+        "nontensor_mib": 2385.3,
+        "graphs_loaded": 19,
+        "ready_used_gib": 22.053,
+        "peak_used_gib": 22.370
+      },
+      "outcome": "served",
+      "expect_fit": true,
+      "outcome_note": "Fit point of the profile, not a test of it: all 19 graphs loaded; gates, GSM8K and needles passed; the largest shapes (one 524K prompt, 32 at once, 31 decodes next to one long context) raised the fullest core to 22.370 GiB at the peak."
     }
   ]
 }

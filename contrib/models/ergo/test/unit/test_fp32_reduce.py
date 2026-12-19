@@ -12,6 +12,8 @@ known, which is why FP32 is stated in the graph):
  - the FP32 path equals the float32 sum rounded once, bit for bit; the BF16 path does not
    (a negative control shows the check can fail), and has the larger error on random data;
  - all_reduce and reduce_scatter; a communicator that returns None, in place or out of place;
+ - the routed expert partial of the MoE layer enters the collective unrounded (FP32 from the
+   kernel to the residual add), and rounding it first gives another result;
  - which collectives of the Ergo layer (attention o_proj prefill and decode, dense layer, MoE
    routed + shared) see FP32 tensors under each mode and phase;
  - the mode off restores the call of the build before this change (BF16 tensor, in place);
@@ -233,6 +235,43 @@ def test_ffn_collective_dtype(monkeypatch, dense, mode, is_decode, expect):
     assert lyr.tp_group.shapes == [(rows, width)]
 
 
+class _RecTP(_TP):
+    """Keeps the tensor each collective receives."""
+
+    def all_reduce(self, x):
+        self.sent = x.clone()
+        return super().all_reduce(x)
+
+    def reduce_scatter(self, x, dim=0):
+        self.sent = x.clone()
+        return super().reduce_scatter(x, dim)
+
+
+@pytest.mark.parametrize("is_decode", [True, False], ids=["decode", "prefill"])
+@pytest.mark.parametrize("mode", ["all", "prefill", "off"])
+def test_routed_partial_enters_the_collective_unrounded(monkeypatch, mode, is_decode):
+    _set_mode(monkeypatch, mode)
+    lyr = _layer(dense=False)
+    lyr.tp_group = _RecTP()
+    rows = 8 if is_decode else 16
+    g = torch.Generator().manual_seed(3)
+    routed = torch.randn(rows, HID, generator=g)  # FP32 values BF16 cannot hold
+    shared = torch.randn(rows, HID, generator=g).to(BF16)
+    assert not torch.equal(routed.to(BF16).float(), routed)
+    lyr.mlp.forward = lambda x, mask=None: (routed, shared)
+    out = lyr._ffn(torch.randn(8, HID).to(BF16), is_decode)
+
+    fp32 = mode == "all" or (mode == "prefill" and not is_decode)
+    sent_routed, sent_shared = lyr.tp_group.sent.chunk(2, dim=-1)
+    want = routed if fp32 else routed.to(BF16)
+    assert sent_routed.dtype == want.dtype and torch.equal(sent_routed, want)
+    assert torch.equal(sent_shared.float(), shared.float())
+    # and it leaves the layer unrounded: routed + norm(shared), both FP32
+    norm = lyr.mlp.shared_norm(shared[:8].float())
+    assert torch.equal(out, want[:8].float() + norm)
+    assert torch.equal(out, routed.to(BF16)[:8].float() + norm) == (not fp32), "rounding first must show"
+
+
 def test_attention_o_proj_collectives(monkeypatch):
     """forward_prefill's reduce_scatter and forward_decode's all_reduce."""
     from test_fp8_prefill_bf16 import _global_attn, _prefill  # same fixtures as the FP8 KV tests
@@ -325,6 +364,32 @@ def test_dynamo_fullgraph_trace_has_fp32_collective(monkeypatch, op):
     _, gm = _trace(fn, x)
     (arg,) = _collective_nodes(gm)[0].args
     assert arg.meta["example_value"].dtype == BF16
+
+
+@pytest.mark.parametrize("is_decode", [True, False], ids=["decode", "prefill"])
+@pytest.mark.parametrize("mode", ["all", "prefill", "off"])
+def test_two_collectives_give_the_joined_result(monkeypatch, mode, is_decode):
+    """VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE: prefill sends the two partials one after the other, in the same dtype,
+    and the layer output does not change. Decode keeps the joined tensor."""
+    import ergo_neuron.model as M
+
+    _set_mode(monkeypatch, mode)
+    rows = 8 if is_decode else 16
+    g = torch.Generator().manual_seed(3)
+    routed, shared = torch.randn(rows, HID, generator=g), torch.randn(rows, HID, generator=g).to(BF16)
+    x = torch.randn(8, HID, generator=g).to(BF16)
+    outs, groups = [], []
+    for split in (False, True):
+        monkeypatch.setattr(M, "_PREFILL_SPLIT_REDUCE", split)
+        lyr = _layer(dense=False)
+        lyr.mlp.forward = lambda x, mask=None: (routed, shared)
+        outs.append(lyr._ffn(x, is_decode))
+        groups.append(lyr.tp_group)
+    assert torch.equal(outs[0], outs[1]) and outs[1].dtype == F32
+    joined, split = groups
+    assert joined.shapes == [(rows, 2 * HID)]
+    assert split.shapes == (joined.shapes if is_decode else [(rows, HID)] * 2)
+    assert {t for _, t in split.seen} == {t for _, t in joined.seen}
 
 
 def test_dynamo_fullgraph_trace_of_the_layer_ffn(monkeypatch):

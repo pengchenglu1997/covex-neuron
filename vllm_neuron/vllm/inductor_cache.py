@@ -235,6 +235,106 @@ def _neff_cache_dir() -> str:
         return ""
 
 
+def _model_graph_switches() -> dict[str, str]:
+    """Return the model env switches that change the traced graph, when they are set.
+
+    A switch that changes a parameter dtype changes the graph, but vLLM's config hash
+    does not see an environment variable, and a restored package whose parameter-dtype
+    guards were filtered out would run the old graph on the new table. Only a
+    non-default value is listed, so a run that does not set a switch keeps the
+    fingerprint it had before the switch existed.
+
+    Examples:
+        >>> _model_graph_switches()  # doctest: +SKIP
+        {}
+        >>> # with VLLM_NEURON_ERGO_EMBED_DTYPE=BFloat16 in the environment:
+        >>> _model_graph_switches()  # doctest: +SKIP
+        {'VLLM_NEURON_ERGO_EMBED_DTYPE': 'bf16'}
+    """
+    switches: dict[str, str] = {}
+    raw = os.environ.get("VLLM_NEURON_ERGO_EMBED_DTYPE", "").strip().lower()
+    if raw not in ("", "fp32", "float32"):
+        switches["VLLM_NEURON_ERGO_EMBED_DTYPE"] = (
+            "bf16" if raw in ("bf16", "bfloat16") else raw
+        )
+    for name in (
+        "VLLM_NEURON_ERGO_HEAD_ROWS",
+        "VLLM_NEURON_ERGO_ROUTE_LOCAL",
+        "VLLM_NEURON_ERGO_DECODE_FLAT",
+        "VLLM_NEURON_ERGO_DECODE_EXACT",
+        "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT",
+        # the last built layer stops after its attention block: another last layer in the trace
+        "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY",
+    ):
+        # on/off switches of the Ergo graph: listed only while on
+        if os.environ.get(name, "").strip().lower() in ("1", "true", "yes"):
+            switches[name] = "1"
+    for name in (
+        "VLLM_NEURON_ERGO_FP8_PREFILL_GATHER",
+        "VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE",
+        "VLLM_NEURON_ERGO_PREFILL_QKV_PE_TRANSPOSE",
+        "VLLM_NEURON_ERGO_OPROJ_FP32_OUT",
+        "VLLM_NEURON_ERGO_MOE_COMPACT",
+        "VLLM_NEURON_ERGO_MOE_ROWS_KERNEL",
+        "VLLM_NEURON_ERGO_MOE_REFERENCE",
+        "VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX",
+        "VLLM_NEURON_ERGO_FP8_DECODE_LANE_SCATTER",
+        "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NARROW",
+        # timing experiment: the K and V cache writes of the global layers are left out of the decode graph
+        "VLLM_NEURON_ERGO_DIAG_SKIP_KV_WRITE",
+    ):
+        # off by default and read as "1" only: without them here, a restart of the same build with one of them
+        # changed restores the package of the other graph, and the switch does nothing
+        if os.environ.get(name, "0") == "1":
+            switches[name] = "1"
+    for name in (
+        # the K write of a packed FP8 pool as torch ops instead of the kernel (the default): other decode and verify graphs
+        "VLLM_NEURON_ERGO_KV_WRITE_KERNEL",
+        "VLLM_NEURON_ERGO_FP8_PREFILL_BF16",
+        "VLLM_NEURON_ERGO_FP8_DECODE_ONE_PASS",
+        "VLLM_NEURON_ERGO_FP8_DECODE_CLAMP",
+    ):
+        if os.environ.get(name, "1") != "1":  # on by default
+            switches[name] = "0"
+    for name, default in (
+        # the stored format of the routed expert weights: another parameter dtype
+        ("VLLM_NEURON_ERGO_EXPERT_FP8", "e5m2"),
+        # how an FP8 global layer's cache is bound (uint8, bf16, separate, separate_fp8): another dtype of the cache inputs
+        ("VLLM_NEURON_FP8_KV_CARRIER", "uint8"),
+    ):
+        value = os.environ.get(name, "").strip().lower()
+        if value not in ("", default):
+            switches[name] = value
+    # a truncated model (bring-up and the layer trace): fewer layers in the trace, and the config hash cannot see it
+    num_layers = os.environ.get("VLLM_NEURON_ERGO_NUM_LAYERS", "").strip()
+    if num_layers:
+        switches["VLLM_NEURON_ERGO_NUM_LAYERS"] = num_layers
+    # another neuronx-cc -O level for the plain decode graphs: another compiled artifact of the same trace
+    decode_opt = os.environ.get("VLLM_NEURON_DECODE_OPT_LEVEL", "").strip()
+    if decode_opt:
+        switches["VLLM_NEURON_DECODE_OPT_LEVEL"] = decode_opt
+    seg_max = os.environ.get("VLLM_NEURON_CP_SEG_MAX", "0").strip()
+    if seg_max not in ("", "0"):  # the segment of the context-parallel prefill attention: another graph
+        switches["VLLM_NEURON_CP_SEG_MAX"] = seg_max
+    reduce_mode = os.environ.get("VLLM_NEURON_ERGO_FP32_REDUCE", "all")
+    if reduce_mode != "all":
+        switches["VLLM_NEURON_ERGO_FP32_REDUCE"] = reduce_mode
+    from vllm_neuron.utils.prefill_pack import pack_size
+
+    if pack_size() > 1:
+        # a packed prefill graph takes one request slot per request of the chunk: another graph shape
+        switches["VLLM_NEURON_PREFILL_PACK"] = str(pack_size())
+    from vllm_neuron.utils import dspark_stack
+
+    if dspark_stack.enabled():
+        # DSpark with packed prefill or the split pool: the drafter's prefill graph takes one slot per packed request
+        switches[dspark_stack.ENV] = "1"
+    if os.environ.get("VLLM_NEURON_ERGO_VERIFY_ATTN", "").strip().lower() == "block":
+        # a DSpark verify block as requests of K + 1 tokens: another decode graph; "rows" (the default) is not listed
+        switches["VLLM_NEURON_ERGO_VERIFY_ATTN"] = "block"
+    return switches
+
+
 def build_fingerprint_inputs(
     vllm_config: "VllmConfig",
     neuron_config: Any,
@@ -246,7 +346,9 @@ def build_fingerprint_inputs(
     sizing inputs, the prefix match unit, the platform target, the compiler
     options, the versions, and the NEFF cache directory. The bucket sets cover
     the Neuron config and the encoder config. The versions cover the framework,
-    the compiler, and the plugin. The result is rank-independent, so every rank
+    the compiler, and the plugin. A model switch that changes a parameter dtype
+    adds a ``model_switches`` entry, only while it is set to a non-default value.
+    The result is rank-independent, so every rank
     derives the same fingerprint.
 
     Examples:
@@ -257,7 +359,7 @@ def build_fingerprint_inputs(
         ...                  "neff_cache_dir"}  # doctest: +SKIP
         True
     """
-    return {
+    inputs = {
         "config_hash": vllm_config.compute_hash(),
         "buckets": _collect_buckets(neuron_config, encoder_neuron_config),
         "kv_cache_sizing": _kv_cache_sizing(vllm_config),
@@ -267,6 +369,22 @@ def build_fingerprint_inputs(
         "versions": _versions(),
         "neff_cache_dir": _neff_cache_dir(),
     }
+    switches = _model_graph_switches()
+    spec = getattr(vllm_config, "speculative_config", None)
+    if (
+        os.environ.get("VLLM_NEURON_DSPARK_K_TABLE", "").strip()
+        and getattr(spec, "method", None) == "dspark"
+    ):
+        # The vLLM config hash leaves the drafts per step out, and the K table sets it per server: it shapes the
+        # verify and drafter graphs, so it is listed while the table is on (the default key does not change).
+        switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    if os.environ.get("VLLM_NEURON_DSPARK_ROWS", "").strip() and getattr(spec, "method", None) == "dspark":
+        # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
+        switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
+        switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    if switches:  # absent when unset, so the default fingerprint does not change
+        inputs["model_switches"] = switches
+    return inputs
 
 
 def compute_fingerprint(inputs: dict[str, Any]) -> str:

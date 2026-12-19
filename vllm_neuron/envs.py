@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_WAITING_ORDER: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_AGE_S: Optional[str] = None
     VLLM_NEURON_WAITING_ORDER_BOOST: Optional[str] = None
+    VLLM_NEURON_WAITING_SKIP_S: Optional[str] = None
+    VLLM_NEURON_PREFILL_PASS_TOKENS: Optional[str] = None
     # Path of a key=value file the scheduler re-reads for the scheduler
     # options above while the server runs (benchmark sweeps). See NeuronScheduler.
     VLLM_NEURON_SCHEDULER_CONTROL_FILE: Optional[str] = None
@@ -65,6 +67,48 @@ if TYPE_CHECKING:
     # vllm_neuron/vllm/core/step_trace.py. The control file's step_trace key switches
     # it on and off while the server runs; this is its start-up value.
     VLLM_NEURON_STEP_TRACE: Optional[str] = None
+    # Path prefix of the worker-side per-step host trace: one jsonl line per step in
+    # <prefix>.<pid>.jsonl (gap before the step, update, input preparation, launch,
+    # sampling). Reads clocks only, never waits for the device. Unset: off, nothing is
+    # wrapped. See vllm_neuron/vllm/worker/host_step_trace.py.
+    VLLM_NEURON_HOST_TRACE: Optional[str] = None
+    # Re-add an evicted request to the runner's persistent batch from numpy arrays kept
+    # from its first add, not from its Python lists. Default 0: the stock InputBatch. See
+    # vllm_neuron/vllm/worker/neuron_input_batch.py.
+    VLLM_NEURON_INPUT_BATCH_CACHE: bool = False
+    # Verify-step input preparation reuses what a step shares with the last one: the device
+    # copies derived from a block table that did not change (the full-table clone, the
+    # trimmed table, the row-to-request tensor of a repeated row layout), and the
+    # sliding-window table check goes by table version, not by comparing the whole table.
+    # The tensors keep the values and shapes of the old path. Default 0: rebuild each step.
+    # See NeuronModelRunner._spec_prep_cache_on.
+    VLLM_NEURON_SPEC_PREP_CACHE: bool = False
+    # Sliding-window groups: upload the whole block table only for a step that reads it (a
+    # prefill). A decode step uploads its window, and gets a constant in place of the whole
+    # table, which no graph reads there unless async speculative decoding corrects positions
+    # on the device (then this switch does nothing). Default 0: upload on every change.
+    # See NeuronModelRunner._swa_table_on_demand.
+    VLLM_NEURON_SWA_TABLE_ON_DEMAND: bool = False
+    # The scheduler hands the runner the output tail of a request it does not hold, not a
+    # copy of the whole prompt and output. Default 0: the full copy. See
+    # NeuronScheduler._make_cached_request_data.
+    VLLM_NEURON_TAIL_TOKEN_IDS: bool = False
+    # Extra prefill row buckets below max_num_batched_tokens, e.g. "512,1024": a short last
+    # chunk then runs in the smallest bucket that holds it, not padded to the full chunk. The
+    # scheduler, the runner and the warm-up all read it through resolve_num_batched_tokens_buckets.
+    # Unset: the configured buckets only. See vllm_neuron/utils/bucket_utils.py.
+    VLLM_NEURON_PREFILL_TAIL_BUCKETS: Optional[str] = None
+    # Several requests in one prefill chunk: the most requests one chunk carries. Unset, empty,
+    # 0 or 1: one request per chunk (stock). Needs the Ergo flat prefill path. See
+    # vllm_neuron/utils/prefill_pack.py.
+    VLLM_NEURON_PREFILL_PACK: Optional[str] = None
+    # DSpark together with the split KV pool and packed prefill, which refuse speculative decoding while
+    # this is off. Default 0. See vllm_neuron/utils/dspark_stack.py.
+    VLLM_NEURON_DSPARK_STACK: bool = False
+    # Give the draft model the target's embedding and LM head before the draft weights load, so
+    # the load allocates no placeholder copies of them. Default 0: the placeholders, aliased later.
+    # See vllm_neuron/vllm/spec_decode/dflash.py.
+    VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD: bool = False
     # Number of spawn worker processes for the EPD Router's HF preprocessing pool.
     VLLM_NEURON_EPD_PREPROC_WORKERS: int = 8
     VLLM_NEURON_EPD_PREPROC_WORKER_THREADS: int = 4
@@ -147,6 +191,21 @@ if TYPE_CHECKING:
     # 1 = NKI ring attention kernel (reads the ring in place and visits only the ring rows a request has
     # filled). Same math on the same BF16 ring.
     VLLM_NEURON_DSPARK_RING_KERNEL: int = 0
+    # 1 = each ring slot lives on one group of ranks instead of all of them. With more ranks than draft KV heads
+    # (64 ranks, 8 heads) every KV head is replicated on ranks / heads = 8 ranks, and so was its whole ring. Now a
+    # slot's ring is on one rank of the 8, which computes all 8 query heads of its KV head for the requests it holds:
+    # ring memory / 8 and ring reads / 8 at a full batch. Needs num_key_value_heads to divide the rank count.
+    VLLM_NEURON_DSPARK_GROUP_RING: int = 0
+    # 1 = a DSpark server with an explicit num_seqs_buckets list also gets the small request buckets whose verify
+    # steps stay at 64 rows or fewer (batch x (K + 1)), so a step with few requests does not pad to the largest one.
+    VLLM_NEURON_DSPARK_VERIFY_BUCKETS: int = 0
+    # DSpark drafts per step from the server's max_num_seqs, from a static table of "max_running:K" pairs, for
+    # example "8:7,32:3". "default" = that table; empty = off (K as configured).
+    VLLM_NEURON_DSPARK_K_TABLE: str = ""
+    # DSpark verify steps on a fixed row budget: a list of verify row counts such as "32,64,128" (at most 128), one
+    # graph for each. The scheduler shares the rows among the running requests each step instead of every request
+    # drafting K. Empty = off (bucket x (K + 1) rows). Replaces VLLM_NEURON_DSPARK_K_TABLE (the two do not combine).
+    VLLM_NEURON_DSPARK_ROWS: str = ""
     # Speculation off above this context length (tokens; 0 = no limit): when the
     # longest sequence in the batch reaches it, the batch decodes one token per
     # step, as near max_model_len. For comparing verify cost at long contexts.
@@ -394,6 +453,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_DSPARK_RING_KERNEL": lambda: int(
         os.getenv("VLLM_NEURON_DSPARK_RING_KERNEL", "0")
     ),
+    "VLLM_NEURON_DSPARK_GROUP_RING": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_GROUP_RING", "0")
+    ),
+    "VLLM_NEURON_DSPARK_VERIFY_BUCKETS": lambda: int(
+        os.getenv("VLLM_NEURON_DSPARK_VERIFY_BUCKETS", "0")
+    ),
+    "VLLM_NEURON_DSPARK_K_TABLE": lambda: os.getenv("VLLM_NEURON_DSPARK_K_TABLE", "").strip(),
+    "VLLM_NEURON_DSPARK_ROWS": lambda: os.getenv("VLLM_NEURON_DSPARK_ROWS", "").strip(),
     "VLLM_NEURON_SPEC_MAX_CONTEXT": lambda: int(
         os.getenv("VLLM_NEURON_SPEC_MAX_CONTEXT", "0")
     ),
@@ -435,12 +502,60 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_WAITING_ORDER_BOOST": lambda: os.getenv(
         "VLLM_NEURON_WAITING_ORDER_BOOST"
     ),
+    # waiting_skip_s: how long others may pass a refused request under
+    # waiting_order=hit_first (default 600).
+    "VLLM_NEURON_WAITING_SKIP_S": lambda: os.getenv("VLLM_NEURON_WAITING_SKIP_S"),
+    # prefill_pass_tokens: a waiting request with at most this many uncached prompt
+    # tokens may run between the chunks of a longer prompt (default 0: off).
+    "VLLM_NEURON_PREFILL_PASS_TOKENS": lambda: os.getenv(
+        "VLLM_NEURON_PREFILL_PASS_TOKENS"
+    ),
     "VLLM_NEURON_SCHEDULER_CONTROL_FILE": lambda: os.getenv(
         "VLLM_NEURON_SCHEDULER_CONTROL_FILE"
     ),
     "VLLM_NEURON_EVICTION_LOG": lambda: os.getenv("VLLM_NEURON_EVICTION_LOG"),
     # Per-step jsonl trace of the engine loop; unset (or empty) is off.
     "VLLM_NEURON_STEP_TRACE": lambda: os.getenv("VLLM_NEURON_STEP_TRACE") or None,
+    # Worker-side per-step host trace (path prefix); unset (or empty) is off.
+    "VLLM_NEURON_HOST_TRACE": lambda: os.getenv("VLLM_NEURON_HOST_TRACE") or None,
+    # Cached arrays for re-adding an evicted request to the persistent batch; 0 is stock.
+    "VLLM_NEURON_INPUT_BATCH_CACHE": lambda: os.getenv(
+        "VLLM_NEURON_INPUT_BATCH_CACHE", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Whole block table of a sliding-window group only for a step that reads it; 0 uploads each change.
+    "VLLM_NEURON_SWA_TABLE_ON_DEMAND": lambda: os.getenv(
+        "VLLM_NEURON_SWA_TABLE_ON_DEMAND", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Reuse of the device tensors that did not change in verify-step preparation; 0 rebuilds.
+    "VLLM_NEURON_SPEC_PREP_CACHE": lambda: os.getenv(
+        "VLLM_NEURON_SPEC_PREP_CACHE", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Output tail, not the whole token list, in the cached-request data; 0 is stock.
+    "VLLM_NEURON_TAIL_TOKEN_IDS": lambda: os.getenv(
+        "VLLM_NEURON_TAIL_TOKEN_IDS", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
+    # Extra prefill row buckets, comma separated; unset or empty adds none.
+    "VLLM_NEURON_PREFILL_TAIL_BUCKETS": lambda: (
+        os.getenv("VLLM_NEURON_PREFILL_TAIL_BUCKETS", "").strip() or None
+    ),
+    # Most requests in one prefill chunk; unset or empty is one per chunk.
+    "VLLM_NEURON_PREFILL_PACK": lambda: (
+        os.getenv("VLLM_NEURON_PREFILL_PACK", "").strip() or None
+    ),
+    # DSpark with the split pool and packed prefill; 0 keeps their refusals.
+    "VLLM_NEURON_DSPARK_STACK": lambda: os.getenv("VLLM_NEURON_DSPARK_STACK", "0")
+    .strip()
+    .lower()
+    in ("1", "true", "yes", "on"),
+    # The draft takes the target's embedding and LM head before its own weights load; 0 is stock.
+    "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD": lambda: os.getenv(
+        "VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "0"
+    ).strip()
+    not in ("0", "false", "False", ""),
     # tp_barrier timeout in seconds (raise for long serial warmups)
     "VLLM_NEURON_BARRIER_TIMEOUT": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BARRIER_TIMEOUT")) or 3600

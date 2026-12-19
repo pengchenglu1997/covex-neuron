@@ -361,7 +361,7 @@ def _first_divergence(ref: dict, got: dict):
             "plain_top1_is_plain_token": bool(row.argmax().item() == ref["tokens"][n])}
 
 
-def _check_tokens(ref_flow: dict, got_flow: dict, what: str) -> dict:
+def _check_tokens(ref_flow: dict, got_flow: dict, what: str, tie_rel: float = TIE_REL) -> dict:
     """Assert every request equals the plain run, or first differs at a near tie; return the divergences."""
     assert got_flow.keys() == ref_flow.keys()
     diverged, bad = {}, {}
@@ -372,7 +372,7 @@ def _check_tokens(ref_flow: dict, got_flow: dict, what: str) -> dict:
         if d is None:
             continue
         diverged[label] = d
-        if not abs(d["rel"]) <= TIE_REL:
+        if not abs(d["rel"]) <= tie_rel:
             bad[label] = d
     print(f"[{what}] {len(ref_flow) - len(diverged)} of {len(ref_flow)} requests equal the plain run token for token; "
           f"first divergences: {diverged}")

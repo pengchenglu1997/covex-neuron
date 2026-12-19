@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from typing import Optional
+import torch
 from torch import Tensor
 
 from nkilib.core.output_projection.output_projection_cte import (
@@ -111,6 +112,7 @@ def _torch_o_proj_impl(
     input_scales: Optional[Tensor] = None,
     weight_scales: Optional[Tensor] = None,
     attention_layout: Optional[OProjAttentionLayout] = None,
+    output_dtype: Optional[torch.dtype] = None,
 ) -> Tensor:
     """
     PyTorch implementation of output projection.
@@ -171,6 +173,8 @@ def _torch_o_proj_impl(
     if bias is not None:
         output = output + bias
 
+    if output_dtype is not None and output.dtype != output_dtype:
+        output = output.to(output_dtype)
     return output
 
 
@@ -182,6 +186,7 @@ def o_proj(
     input_scales: Optional[Tensor] = None,
     weight_scales: Optional[Tensor] = None,
     attention_layout: Optional[OProjAttentionLayout] = None,
+    output_dtype: Optional[torch.dtype] = None,
 ) -> Tensor:
     """
     Output Projection API that automatically selects between NKI kernels and PyTorch fallback.
@@ -223,6 +228,10 @@ def o_proj(
             contract as ``input_scales``: ``(128, 1)`` for STATIC and STATIC_MX.
         attention_layout: Layout of a 4D attention tensor. None uses the
             layout that the quantization type implies.
+        output_dtype: Dtype of the result (None keeps the input dtype). Only
+            torch.float32 is mapped on the NKI path; the library kernel rounds
+            the PSUM sum to a BF16 tile and widens it in the final DMA, so the
+            FP32 result holds the BF16-rounded values.
 
     Returns:
         Output tensor with shape [B, S, H]
@@ -258,6 +267,14 @@ def o_proj(
 
     if _can_use_kernel(active, weight, quantization_type, attention_layout):
         wrapped_output_projection = wrap_nki(output_projection)
+        if output_dtype is None:
+            nki_out_dtype = None
+        elif output_dtype == torch.float32:
+            import nki.language as nl
+
+            nki_out_dtype = nl.float32
+        else:
+            raise ValueError(f"o_proj output_dtype must be None or torch.float32, got {output_dtype}")
 
         return wrapped_output_projection[get_logical_nc_config()](
             attention=active,
@@ -266,7 +283,7 @@ def o_proj(
             quantization_type=quantization_type,
             input_scales=input_scales,
             weight_scales=weight_scales,
-            output_dtype=None,
+            output_dtype=nki_out_dtype,
             dtype_mode=DtypeMode.NON_OCP,
             compact_weight_scales=False,
             attention_layout=attention_layout,
@@ -280,4 +297,5 @@ def o_proj(
         input_scales=input_scales,
         weight_scales=weight_scales,
         attention_layout=attention_layout,
+        output_dtype=output_dtype,
     )

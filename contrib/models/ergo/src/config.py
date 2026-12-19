@@ -21,6 +21,77 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 
 NUM_LAYERS_ENV = "VLLM_NEURON_ERGO_NUM_LAYERS"
 ATTN_ONLY_ENV = "VLLM_NEURON_ERGO_LAST_LAYER_ATTN_ONLY"
+EMBED_DTYPE_ENV = "VLLM_NEURON_ERGO_EMBED_DTYPE"
+HEAD_ROWS_ENV = "VLLM_NEURON_ERGO_HEAD_ROWS"
+ROUTE_LOCAL_ENV = "VLLM_NEURON_ERGO_ROUTE_LOCAL"
+DECODE_FLAT_ENV = "VLLM_NEURON_ERGO_DECODE_FLAT"
+DECODE_EXACT_ENV = "VLLM_NEURON_ERGO_DECODE_EXACT"
+PREFILL_GLOBAL_FLAT_ENV = "VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT"
+
+
+def _flag(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return False
+    if raw in ("1", "true", "yes"):
+        return True
+    raise ValueError(f"{name}={raw!r} must be 1 or 0")
+
+
+def head_rows() -> bool:
+    """``VLLM_NEURON_ERGO_HEAD_ROWS=1``: a prefill chunk gathers only its sampled rows before the
+    LM head, not the whole chunk. Off by default. Read when the graph is traced."""
+    return _flag(HEAD_ROWS_ENV)
+
+
+def route_local() -> bool:
+    """``VLLM_NEURON_ERGO_ROUTE_LOCAL=1``: prefill MoE layers route each core's own token rows and
+    gather the routing, not route every row on every core. Off by default. Read when the graph is traced."""
+    return _flag(ROUTE_LOCAL_ENV)
+
+
+def decode_flat() -> bool:
+    """``VLLM_NEURON_ERGO_DECODE_FLAT=1``: plain decode uses one graph per batch size for every
+    context length. The global layers read a full-width block table and build the prior mask on
+    the chip from each row's own length, and the flash loop stops after the tiles the longest row
+    fills. Off by default. Read when the graph is traced; the runner reads the same variable to drop
+    the context buckets."""
+    return _flag(DECODE_FLAT_ENV)
+
+
+def decode_exact() -> bool:
+    """``VLLM_NEURON_ERGO_DECODE_EXACT=1``: the global layers of a flat decode step run our own attention kernel over
+    each row's own pages (work list exact to 512 slots per row), not the library kernel with its loop bound. Needs
+    ``VLLM_NEURON_ERGO_DECODE_FLAT=1`` (raises without it). Off by default. Read when the graph is traced."""
+    on = _flag(DECODE_EXACT_ENV)
+    if on and not decode_flat():
+        raise ValueError(f"{DECODE_EXACT_ENV}=1 needs {DECODE_FLAT_ENV}=1")
+    return on
+
+
+def prefill_global_flat() -> bool:
+    """``VLLM_NEURON_ERGO_PREFILL_GLOBAL_FLAT=1``: prefill of the global-attention layers gathers the
+    request's local KV blocks once into a flat buffer and runs plain attention with a per-query
+    upper bound (``prefill_flat.py``), not the segmented kernel. Off by default. Read when the
+    graph is traced."""
+    return _flag(PREFILL_GLOBAL_FLAT_ENV)
+
+
+def embed_dtype() -> torch.dtype:
+    """Storage dtype of the vocabulary embedding table: ``VLLM_NEURON_ERGO_EMBED_DTYPE``
+    = ``fp32`` (default, the checkpoint's own dtype) or ``bf16``. The published Ergo precision
+    policy (row "Embedding": BF16 or FP32, native FP32) allows both. ``bf16`` halves the table
+    (128 -> 64 MiB per TP rank at TP 64); the checkpoint's FP32 values are rounded to BF16 once
+    at load. The sum over ranks stays FP32 (the lookup is cast up before the collective), so the
+    reduction keeps "BF16 input, FP32 accumulation". Read when the model is built: a compiled
+    graph keeps the dtype of its trace. The LM head is BF16 in both modes (policy: must match
+    native)."""
+    raw = os.environ.get(EMBED_DTYPE_ENV, "").strip().lower()
+    if raw in ("", "fp32", "float32"):
+        return torch.float32
+    if raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    raise ValueError(f"{EMBED_DTYPE_ENV}={raw!r} must be fp32 or bf16")
 
 
 def last_layer_attn_only() -> bool:

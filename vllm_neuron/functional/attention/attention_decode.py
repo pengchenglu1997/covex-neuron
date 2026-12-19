@@ -404,6 +404,8 @@ def _torch_compatible_attention_block_tkg_kernel_dcp(
     dcp_size: int = 1,
     dcp_group_ranks=None,
     dcp_collective_mode_resolved=None,
+    # -- flash-attention loop bound (int32 [1], largest prior length in slots)
+    max_context_len: Tensor = None,
 ):
     """Torch-friendly @nki.jit wrapper that reconstructs NKI objects (SbufManager,
     QuantizationType, ReplicaGroup) from plain args and delegates to
@@ -473,6 +475,7 @@ def _torch_compatible_attention_block_tkg_kernel_dcp(
         pos_ids=pos_ids,
         swa_start_pos_ids=swa_start_pos_ids,
         S_ctx=None,
+        max_context_len=max_context_len,
     )
 
 
@@ -1578,6 +1581,8 @@ def attention_decode(
     dcp_active_owner: Optional[Tensor] = None,
     # -- explicit FP8 fused-mask selection
     fp8_fused_mask_allowed: bool = False,
+    # -- flash-attention loop bound (DCP kernel only)
+    max_context_len: Optional[Tensor] = None,
     # -- LoRA (Multi-LoRA serving)
     lora_qkv_A: Optional[Tensor] = None,
     lora_k_A: Optional[Tensor] = None,
@@ -1717,6 +1722,16 @@ def attention_decode(
                             ``reduce_scatter``, or ``all_to_all``.
         dcp_active_owner:   [B] or [B, S_tkg] DCP active-token owner gate for
                             the fused ``pos_ids`` path.
+        max_context_len:    [1] int32 @ HBM, the largest prior length (in this
+                            rank's cache slots) of any row. The kernel's flash
+                            loop then runs ``ceil(max_context_len / 8192)`` tiles
+                            of the block table, not all of them (a prior length
+                            of 0 still runs one). Needs ``pos_ids``, ``dcp_size
+                            > 1`` and a table width that is a multiple of 8192
+                            slots; with a table of 8192 slots or fewer there is
+                            one tile and the value changes nothing. The torch
+                            fallback reads the whole table (its mask hides the
+                            rest) and ignores it.
         fp8_fused_mask_allowed: Keep ``pos_ids`` on the FP8 fused-mask path
                             instead of rerouting to the external mask.
         lora_qkv_A, lora_k_A, lora_v_A: Optional per-slot LoRA A weights of
@@ -1843,6 +1858,15 @@ def attention_decode(
                 f"({S_tkg_x}); got {tuple(attention_mask.shape)}"
             )
 
+    if max_context_len is not None:
+        if pos_ids is None:
+            raise ValueError(
+                "max_context_len needs the fused mask (pos_ids): the kernel builds "
+                "the prior mask on-chip, so the tiles past the bound are never read"
+            )
+        if dcp_size <= 1:
+            raise ValueError("max_context_len is wired for the DCP kernel only")
+
     can_use_kernel = _can_use_attention_block_kernel(
         X=X,
         V_cache=V_cache,
@@ -1937,6 +1961,7 @@ def attention_decode(
                 dcp_collective_mode_resolved=dcp_collective_mode_resolved,
                 pos_ids=pos_ids,
                 swa_start_pos_ids=swa_start_pos_ids,
+                max_context_len=max_context_len,
             )
         else:
             wrapped = wrap_nki(_torch_compatible_attention_block_tkg_kernel)
@@ -2040,7 +2065,29 @@ def attention_decode(
         # pos_ids is provided (fused mask-gen path), build the equivalent full
         # mask via gen_attention_decode_mask so kernel and torch paths produce
         # identical numerics.
-        if pos_ids is not None:
+        if pos_ids is not None and dcp_size > 1:
+            # Under DCP pos_ids is the rank-local filled-slot count, and the active
+            # token counts only on its owner rank (the kernel takes the owner from
+            # the active-only mask, which this branch replaces).
+            from vllm_neuron.functional.attention.attention_decode_mask import (
+                gen_attention_decode_mask,
+            )
+
+            assert S_tkg_x == 1, "the DCP fused mask is one token per row"
+            attention_mask = gen_attention_decode_mask(
+                pos_ids=pos_ids.reshape(1, B_x * S_tkg_x).to(torch.float32),
+                bs=B_x,
+                q_head=q_heads_local * dcp_size,
+                s_active=S_tkg_x,
+                s_prior=S_ctx_local,
+                block_len=block_len_local,
+                local_filled_slots=pos_ids.reshape(-1).to(torch.float32),
+                dcp_active_mask=None
+                if dcp_active_owner is None
+                else dcp_active_owner.reshape(-1).to(torch.float32),
+                kv_heads=kv_heads,
+            )
+        elif pos_ids is not None:
             from vllm_neuron.functional.attention.attention_decode_mask import (
                 gen_attention_decode_mask,
             )

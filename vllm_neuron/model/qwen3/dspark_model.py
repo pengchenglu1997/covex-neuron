@@ -29,6 +29,13 @@ above every later query. The last slot is scratch: rows that must not be stored
 (batch padding, context rows that fall out of the window within one write) go
 there and are never read by a real request. ``RING = window + block_size``, so
 writing a block never evicts a position its own anchor still reads.
+
+With ``VLLM_NEURON_DSPARK_GROUP_RING=1`` and more ranks than KV heads, the ranks that
+hold the same KV head share its slots instead of each keeping all of them: slot ``s``
+is on replica ``s % G`` (``G`` = ranks / KV heads) as local slot ``s // G``. That rank
+computes the attention of all query heads of its KV head for the requests it holds,
+and the sum over the ranks that already follows the output projection hands the rows
+to everybody. Ring memory and ring reads per rank fall by ``G``.
 """
 
 import logging
@@ -59,6 +66,12 @@ from vllm_neuron.model.qwen3.dflash_model import (
 )
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.parallel.neuron_parallel_state import try_get_rank_in_group_tensor
+from vllm_neuron.utils.weight_loader import (
+    fused_qkv_weight_loader,
+    set_weight_loader,
+    sharding_weight_loader,
+    with_rank_override,
+)
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
@@ -121,6 +134,7 @@ def dspark_window_record(
         "meets_shipped_window": shipped is not None and window == shipped,
         "ring_len": backbone.ring_len,
         "ring_slots": slots,
+        "ring_slots_per_core": backbone.num_local_slots,
         "draft_kv_dtype": str(kv.dtype).removeprefix("torch.") if kv is not None else None,
         "draft_weight_dtype": str(backbone.config.torch_dtype).removeprefix("torch."),
         "ring_bytes_per_core": backbone.ring_bytes(),
@@ -175,6 +189,12 @@ class DSparkQwen3Model(DFlashQwen3Model):
         self.register_buffer("_fused_kv_weight", None, persistent=False)
         self._ring_copy_failed = False
         self._ring_kernel_refused = False
+        self.ring_groups = self._ring_groups()
+        # Slots on this rank: all of them, or its share when the KV head's replicas split them.
+        self.num_local_slots = -(-self.num_slots // self.ring_groups)
+        if self.ring_groups > 1:
+            for layer in self.layers:
+                self._widen_to_kv_head(layer.self_attn)
 
     @property
     def k_ring(self) -> list[torch.Tensor] | None:
@@ -194,13 +214,110 @@ class DSparkQwen3Model(DFlashQwen3Model):
             return 0
         return self.ring_pos.nbytes + sum(t.nbytes for t in self.k_ring + self.v_ring)
 
+    # -- slots shared by the replicas of a KV head ---------------------------
+
+    def _ring_groups(self) -> int:
+        """``G``: over how many ranks the ring slots are split (1 = every rank holds every slot)."""
+        if not envs.VLLM_NEURON_DSPARK_GROUP_RING:
+            return 1
+        attn = self.layers[0].self_attn
+        world, heads = attn.world_size, attn.num_key_value_heads
+        if world <= heads:
+            logger.info("DSpark: VLLM_NEURON_DSPARK_GROUP_RING=1 changes nothing: no KV head is replicated (%d ranks, %d heads)",
+                        world, heads)
+            return 1
+        if world % heads or attn.num_attention_heads % world:
+            raise ValueError(
+                f"VLLM_NEURON_DSPARK_GROUP_RING=1 needs the rank count to be a multiple of the KV heads and the query "
+                f"heads a multiple of the rank count, got {world} ranks, {heads} KV heads, {attn.num_attention_heads} query heads"
+            )
+        return world // heads
+
+    def _widen_to_kv_head(self, attn) -> None:
+        """Give ``attn`` the query and output weights of every query head of this rank's KV head.
+
+        Afterwards the module looks like one rank of a ``num_key_value_heads``-way split, which is what the
+        replicas are; only the sum after the output projection still runs over all ranks.
+        """
+        heads = attn.num_key_value_heads
+        nh = attn.num_attention_heads // heads
+        attn.num_attention_heads_per_rank = nh
+        attn.num_key_value_groups = nh
+        attn.q_size = nh * attn.head_dim
+        attn.qkv_split_indices = [attn.q_size, attn.q_size + attn.kv_size]
+        old = attn.qkv_proj_weight
+        attn.qkv_proj_weight = nn.Parameter(old.new_empty(attn.hidden_size, attn.q_size + 2 * attn.kv_size))
+        attn.o_proj_weight = nn.Parameter(old.new_empty(attn.q_size, attn.hidden_size))
+        head = attn.rank // self.ring_groups
+        set_weight_loader(
+            attn.qkv_proj_weight,
+            with_rank_override(
+                fused_qkv_weight_loader(
+                    q_size=attn.q_size, kv_size=attn.kv_size, shard_dim=1, num_shards=heads, is_storage_transposed=True
+                ),
+                head,
+            ),
+        )
+        set_weight_loader(
+            attn.o_proj_weight,
+            with_rank_override(
+                sharding_weight_loader(
+                    shard_dim=0, shard_size=attn.q_size, num_shards=heads, is_storage_transposed=True
+                ),
+                head,
+            ),
+        )
+
+    def _replica(self, device) -> torch.Tensor:
+        """This rank's replica index ``[1]``, from the stamped rank tensor (one traced graph for all ranks)."""
+        group = get_tp_group()
+        rank = try_get_rank_in_group_tensor(group)
+        if rank is None:
+            rank = torch.tensor([group.rank_in_group], dtype=torch.int32)
+        return rank.to(device=device, dtype=torch.int32).view(1) % self.ring_groups
+
+    def _is_local(self, slots: torch.Tensor) -> torch.Tensor:
+        """Which of ``slots`` this rank holds (never the scratch slot)."""
+        slots = slots.to(torch.int32)
+        return (slots < self.num_slots) & (slots % self.ring_groups == self._replica(slots.device))
+
+    def local_slots(self, slots: torch.Tensor) -> torch.Tensor:
+        """Map slots to this rank's ring rows; a slot of another replica and the scratch slot give the local scratch row."""
+        if self.ring_groups == 1:
+            return slots
+        slots = slots.to(torch.int32)
+        return torch.where(self._is_local(slots), slots // self.ring_groups, torch.full_like(slots, self.num_local_slots))
+
+    def _local_rows(self, ring_slots: torch.Tensor) -> dict:
+        """Which batch rows this rank computes, as fixed-size index lists.
+
+        Returns:
+            ``rows [b]``: batch row of each local row (0 for an unused one), ``slots [b]``: its ring row (the local
+            scratch for an unused one), ``back [B]``: local row of each batch row, ``b`` for a row of another
+            replica. ``min(B, local slots)`` rows always suffice: two requests never share a slot. At least 2 rows:
+            the compiler fails on the gathers of a single local row (NCC_ILSM902).
+        """
+        B = ring_slots.shape[0]
+        b = max(2, min(B, self.num_local_slots))
+        dev = ring_slots.device
+        mine = self._is_local(ring_slots)
+        order = torch.arange(B, dtype=torch.int32, device=dev)
+        # number of local rows before each row (no cumsum: a small comparison table)
+        before = ((order[None, :] < order[:, None]) & mine[None, :]).sum(dim=1).to(torch.int32)
+        back = torch.where(mine, before, torch.full_like(before, b))
+        hit = back[None, :] == torch.arange(b, dtype=torch.int32, device=dev)[:, None]  # [b, B], at most one per row
+        rows = (hit.to(torch.int32) * order[None, :]).sum(dim=1).to(torch.int32)
+        local = self.local_slots(ring_slots)
+        slots = torch.where(hit.any(dim=1), local.index_select(0, rows.long()), torch.full_like(rows, self.num_local_slots))
+        return {"rows": rows.long(), "slots": slots, "back": back.long()}
+
     # -- ring --------------------------------------------------------------
 
     def allocate_ring(self, device: torch.device) -> None:
         """Allocate the ring (every row empty) and the fused context K/V weight."""
         attn0 = self.layers[0].self_attn
         shape = (
-            self.num_slots + 1,
+            self.num_local_slots + 1,
             self.ring_len,
             attn0.num_key_value_heads_per_rank,
             attn0.head_dim,
@@ -210,7 +327,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
             setattr(self, f"k_ring_{i}", torch.zeros(shape, dtype=dtype, device=device))
             setattr(self, f"v_ring_{i}", torch.zeros(shape, dtype=dtype, device=device))
         self.ring_pos = torch.full(
-            (self.num_slots + 1, self.ring_len),
+            (self.num_local_slots + 1, self.ring_len),
             RING_EMPTY,
             dtype=torch.int32,
             device=device,
@@ -227,6 +344,10 @@ class DSparkQwen3Model(DFlashQwen3Model):
         hundred KiB, once per new request. If the device also refuses that copy,
         a new tensor with the same contents takes the buffer's place.
         """
+        if self.ring_groups > 1:
+            if slot % self.ring_groups != get_tp_group().rank_in_group % self.ring_groups:
+                return  # another replica holds it
+            slot //= self.ring_groups
         host = self.ring_pos.detach().to("cpu", copy=True)
         host[slot] = RING_EMPTY
         try:
@@ -257,6 +378,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
                 token that must not be stored.
         """
         L = len(self.layers)
+        context_slots = self.local_slots(context_slots)
         attn0 = self.layers[0].self_attn
         nkv, hd = attn0.num_key_value_heads_per_rank, attn0.head_dim
         C = context_states.shape[0]
@@ -335,6 +457,11 @@ class DSparkQwen3Model(DFlashQwen3Model):
         """
         if state is None:
             state = {}
+        split = state.get("split")
+        if split is not None:  # only the rows whose ring is on this rank
+            all_rows, N = ring_slots.shape[0], x.shape[0] // ring_slots.shape[0]
+            x = x.view(all_rows, N, -1).index_select(0, split["rows"]).reshape(-1, x.shape[-1])
+            positions, cos, sin, ring_slots = split["positions"], split["cos"], split["sin"], split["slots"]
         B = ring_slots.shape[0]
         T = x.shape[0]
         N = T // B
@@ -373,6 +500,10 @@ class DSparkQwen3Model(DFlashQwen3Model):
             probs = torch.softmax(scores, dim=-1)
             out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
         out = out.reshape(T, nh * hd).to(attn.dtype) @ attn.o_proj_weight
+        if split is not None:  # back to the batch rows; a row of another replica adds zero to the sum below
+            out = out.view(B, N, -1)
+            out = torch.cat([out, torch.zeros_like(out[:1])], dim=0).index_select(0, split["back"])
+            out = out.reshape(all_rows * N, -1)
         if attn.world_size > 1:
             # Use the result: GroupCoordinator.all_reduce may be out of place.
             out = attn.tp_group.all_reduce(out)
@@ -396,6 +527,15 @@ class DSparkQwen3Model(DFlashQwen3Model):
         ).to(dtype)
         cos, sin = self.rotary_emb(positions, device=hidden_states.device, dtype=dtype)
         state: dict = {}
+        if self.ring_groups > 1:
+            split = self._local_rows(ring_slots)
+            B = ring_slots.shape[0]
+
+            def take(t):  # [B * N, ...] -> the local rows
+                return t.view(B, -1, *t.shape[1:]).index_select(0, split["rows"]).reshape(-1, *t.shape[1:])
+
+            split.update(positions=take(positions), cos=take(cos), sin=take(sin))
+            state["split"] = split
         for i, layer in enumerate(self.layers):
             residual = hidden_states
             h = layer.input_layernorm(hidden_states)

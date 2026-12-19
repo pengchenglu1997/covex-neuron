@@ -2,13 +2,16 @@
 """One tensor-parallel rank of the DSpark drafter, for ``test_dspark_drafter.py``.
 
 Run as a script, one process per rank, over a gloo group:
-``python dspark_tp_worker.py RANK WORLD WORKDIR ODS``. Rank ``r`` loads its shard of
+``python dspark_tp_worker.py RANK WORLD WORKDIR ODS GROUP_RING``. Rank ``r`` loads its shard of
 the checkpoint in ``WORKDIR``, borrows its shard of the target's embedding and LM head,
 drives the drafter through a prefill and three verify steps, and checks every draft
 against the single-process reference. It writes ``WORKDIR/rank{r}.txt``: ``ok`` and the
-drafts, or the mismatch.
+drafts, or the mismatch. With ``GROUP_RING`` 1 the ring slots are split over the ranks of
+a KV head (``VLLM_NEURON_DSPARK_GROUP_RING``): five slots, three requests on both replicas,
+and the bytes of the ring are checked too.
 """
 
+import os
 import pathlib
 import sys
 
@@ -42,8 +45,9 @@ class _TPGroup:
         return x
 
 
-def main(rank, world, workdir, ods):
+def main(rank, world, workdir, ods, grouped):
     window, k, seed = 8, 3, 21
+    slots = 5 if grouped else 3
     # The full-size reference target, built before the group exists (unsharded).
     ck, full_target = t._checkpoint(seed), t._target(seed)
     dist.init_process_group(
@@ -58,7 +62,7 @@ def main(rank, world, workdir, ods):
         else None
     )
     m = dspark_model.DSparkQwen3ForCausalLM.from_configs(
-        t._hf_config(window, 3), start_layer_idx=0, neuron_config=nc
+        t._hf_config(window, slots), start_layer_idx=0, neuron_config=nc
     )
     result = SafetensorsCheckpoint(workdir).load_sharded(
         rank, world, m, m.checkpoint_mappings(), torch.device("cpu"), strict=False
@@ -92,6 +96,21 @@ def main(rank, world, workdir, ods):
     reqs = [t._Req(slot=2, prompt_len=20, seed=1), t._Req(slot=0, prompt_len=5, seed=2)]
     accepts = [[2, 0], [3, 1], [0, 3]]
     seen, problems = [], []
+    if grouped:
+        reqs.insert(1, t._Req(slot=3, prompt_len=12, seed=3))  # on the other replica
+        accepts = [[2, 1, 0], [3, 3, 1], [0, 2, 3]]
+        # 5 slots over 2 replicas: 3 local ones and the scratch row
+        rows = [x.shape[0] for x in m.model.k_ring + m.model.v_ring + [m.model.ring_pos]]
+        if set(rows) != {4}:
+            problems.append(f"ring rows {rows}, want 4")
+        # Slot 0 held another request before: only its owner may clear it, and nothing of it may be read.
+        m.model.ring_pos.fill_(2)
+        for s in range(slots):
+            m.model.free_slot(s)
+        left = (m.model.ring_pos[:-1] != t.RING_EMPTY).any(dim=1).tolist()
+        want = [s for s in range(3) if rank % 2 + 2 * s >= slots]  # a row no slot maps to
+        if [i for i, x in enumerate(left) if x] != want:
+            problems.append(f"rows still filled after the clear: {left}, want {want}")
     for step in range(len(accepts) + 1):
         _, drafts, _ = t._step(m, reqs, verify=step > 0)
         for b, r in enumerate(reqs):
@@ -111,4 +130,5 @@ def main(rank, world, workdir, ods):
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4] == "1")
+    os.environ["VLLM_NEURON_DSPARK_GROUP_RING"] = sys.argv[5]
+    main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4] == "1", sys.argv[5] == "1")

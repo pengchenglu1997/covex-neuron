@@ -20,7 +20,7 @@ import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
-import ergo_neuron.model as M
+import ergo_neuron.attention as M
 import vllm_neuron.functional as NF
 from test_fp8_prefill_bf16 import BS, D, FP8, H, _attn, _fp8, _global_attn, _Group, _prefill
 

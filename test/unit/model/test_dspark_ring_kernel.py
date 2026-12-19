@@ -123,6 +123,9 @@ CASES = [
     ("window-300-of-1032", 2, 1, 1, 7, 1032, 300, [900, 2500], [0, 1], ()),
     # several kv heads, two query heads per kv head
     ("2kv-2q-per-kv", 2, 2, 2, 5, 1032, 1024, [700, 2000], [1, 0], ()),
+    # VLLM_NEURON_DSPARK_GROUP_RING at TP 64: all 8 query heads of the kv head, 24 slots over 8 replicas = 3 rows + scratch
+    ("split-ring-8q-per-kv", 3, 1, 8, 8, 32776, 32768, [100, 20000, 40000], [0, 2, 1], ()),
+    ("split-ring-one-row-unused", 3, 1, 8, 8, 4104, 4096, [700, 0, 9000], [1, 3, 0], ()),
     # a slot taken over from a longer request: its rows hold huge stale K/V with empty positions
     ("slot-reuse-cleared", 2, 1, 1, 7, 1032, 1024, [10, 600], [0, 1], (0, 1)),
     # no history (first block of a request) and the scratch slot of padding rows

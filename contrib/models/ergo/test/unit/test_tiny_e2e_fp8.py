@@ -187,6 +187,7 @@ def _install_path_probe(path: str) -> list:
 
     # NaN probe: where a NaN first appears (layer, sublayer), per process.
     import ergo_neuron.model as em
+    import ergo_neuron.attention as ergo_attention
 
     def nan_count(t):
         if isinstance(t, tuple):
@@ -221,7 +222,7 @@ def _install_path_probe(path: str) -> list:
     undo.append((NF, "_e2e_probe_path", None))
     # What this process sees of the arm toggles (read from its own env / module globals).
     log({"fn": "toggle", "role": "toggle", "nki": False,
-         "fp8_prefill_bf16": bool(em._FP8_PREFILL_BF16), "moe_reference": bool(moe._REFERENCE),
+         "fp8_prefill_bf16": bool(ergo_attention._FP8_PREFILL_BF16), "moe_reference": bool(moe._REFERENCE),
          "carrier": os.environ.get("VLLM_NEURON_FP8_KV_CARRIER"),
          "env_prefill": os.environ.get("VLLM_NEURON_ERGO_FP8_PREFILL_BF16")})
 
@@ -370,6 +371,7 @@ def _run_arm(ckpt: str, arm: str, chunk_name: str) -> dict:
 
     import ergo_neuron
     import ergo_neuron.model as ergo_model
+    import ergo_neuron.attention as ergo_attention
 
     cfg, chunk = ARMS[arm], CHUNKS[chunk_name]
     os.makedirs(OUT, exist_ok=True)
@@ -400,9 +402,9 @@ def _run_arm(ckpt: str, arm: str, chunk_name: str) -> dict:
     with _env(env):
         # The env vars above reach spawned workers (they import ergo_neuron afresh). Setting the module
         # globals too serves forked workers, which inherit this process's modules.
-        old_flag = ergo_model._FP8_PREFILL_BF16
+        old_flag = ergo_attention._FP8_PREFILL_BF16
         if cfg["prefill_bf16"] is not None:
-            ergo_model._FP8_PREFILL_BF16 = bool(cfg["prefill_bf16"])
+            ergo_attention._FP8_PREFILL_BF16 = bool(cfg["prefill_bf16"])
         undo = _install_path_probe(path_log)
         import ergo_neuron.moe as ergo_moe
 
@@ -441,7 +443,7 @@ def _run_arm(ckpt: str, arm: str, chunk_name: str) -> dict:
                 print(f"[{tag}] {name} len={len(p)} tokens={res[name]['tokens']}", flush=True)
         finally:
             llm.llm_engine.engine_core.shutdown()
-            ergo_model._FP8_PREFILL_BF16 = old_flag
+            ergo_attention._FP8_PREFILL_BF16 = old_flag
             ergo_moe._REFERENCE = old_ref
             for mod, name, orig in undo:
                 setattr(mod, name, orig)

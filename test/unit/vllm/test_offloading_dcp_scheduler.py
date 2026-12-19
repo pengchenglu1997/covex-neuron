@@ -307,3 +307,89 @@ def test_peek_skips_requests_with_transfers_and_prefix_cache_opt_out(geometry):
     assert rig.connector.peek_host_hit(request, 0) == 0
     unknown = type("R", (), {"request_id": "nope", "skip_reading_prefix_cache": False})()
     assert rig.connector.peek_host_hit(unknown, 0) == 0
+
+
+# ---------------------------------------------------------------- host version and touch
+
+
+def _abort(rig, request):
+    from vllm.v1.request import RequestStatus
+
+    rig.scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+
+def _fill_host(rig, seeds):
+    """Serve prompts of 128 tokens, one per seed; returns the host chunks one takes."""
+    manager = rig.manager
+    start = manager._get_num_free_chunks()
+    rig.serve(prompt(seeds[0], 128))
+    cost = start - manager._get_num_free_chunks()
+    for seed in seeds[1:]:
+        rig.serve(prompt(seed, 128))
+    return cost
+
+
+def _host_scene(geometry, touch):
+    """A is stored first, then B, then enough others to leave less than one prompt of
+    room. A is touched (or not) while it is waiting to be served again; then one more
+    prompt is stored and the host tier evicts its oldest chunks. Returns the host
+    hits of A and B afterwards."""
+    rig = SchedulerRig(geometry, cpu_bytes_to_use=1 << 20)
+    manager = rig.manager
+    cost = _fill_host(rig, [0, 1])
+    seed = 2
+    while manager._get_num_free_chunks() >= cost:
+        rig.serve(prompt(seed, 128))
+        seed += 1
+    a2 = rig.new_request(prompt(0, 128))
+    rig.evict_hbm()
+    if touch:
+        assert rig.connector.touch_host_hit(a2, 0) > 0
+    _abort(rig, a2)
+    rig.serve(prompt(seed, 128))  # stores one prompt more: evicts the oldest chunks
+    rig.evict_hbm()
+    return [
+        rig.connector.peek_host_hit(rig.new_request(prompt(p, 128)), 0) for p in (0, 1)
+    ]
+
+
+def test_without_a_touch_the_oldest_host_chunks_go(geometry):
+    hit_a, hit_b = _host_scene(geometry, touch=False)
+    assert hit_a < 96 <= hit_b  # A, the oldest, lost chunks
+
+
+def test_touched_host_hit_survives_the_eviction(geometry):
+    hit_a, hit_b = _host_scene(geometry, touch=True)
+    assert hit_a == 96 > hit_b  # B is now the oldest and lost chunks
+
+
+def test_touch_changes_no_lookup_state(geometry):
+    rig = SchedulerRig(geometry, cpu_bytes_to_use=8 << 20)
+    tokens = prompt(3, 300)
+    rig.serve(tokens)
+    rig.evict_hbm()
+    request = rig.new_request(tokens)
+    before = _state(rig, request)
+    stats_before = repr(rig.offloading.get_stats())
+    assert rig.connector.touch_host_hit(request, 0) == (300 - 1) // ALIGN * ALIGN
+    assert _state(rig, request) == before
+    assert rig.lookups_of(request) == []
+    assert repr(rig.offloading.get_stats()) == stats_before
+    request.skip_reading_prefix_cache = True
+    assert rig.connector.touch_host_hit(request, 0) == 0
+
+
+def test_host_cache_version_moves_with_stores_and_not_with_peeks(geometry):
+    rig = SchedulerRig(geometry, cpu_bytes_to_use=8 << 20)
+    connector = rig.connector
+    v0 = connector.host_cache_version
+    assert connector.host_cache_version == v0
+    tokens = prompt(7, 200)
+    rig.serve(tokens)
+    v1 = connector.host_cache_version
+    assert v1 > v0
+    rig.evict_hbm()
+    request = rig.new_request(tokens)
+    connector.peek_host_hit(request, 0)
+    connector.touch_host_hit(request, 0)
+    assert connector.host_cache_version == v1

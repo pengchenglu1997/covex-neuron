@@ -36,7 +36,8 @@
 #   CPU_TESTS_RUFF_SELECT  rules for lint (default E4,E7,E9,F: syntax errors, undefined names F821, unused imports);
 #                        the settings in pyproject.toml (G004, per-file ignores) still apply
 #
-# What it sets itself: VLLM_NEURON_CPU_MODE=1, NEURON_LOGICAL_NC_CONFIG=2, and a PYTHONPATH on which `ergo_neuron`
+# What it sets itself: VLLM_NEURON_CPU_MODE=1, NEURON_LOGICAL_NC_CONFIG=2, NEURON_PLATFORM_TARGET_OVERRIDE=trn2 (unless
+# the caller set another target; without a device nki would simulate trn3, not the served chip), and a PYTHONPATH on which `ergo_neuron`
 # resolves to contrib/models/ergo/src (when the package is not installed). Exit status: 0 only if every selected
 # group passed (skipped groups do not fail, unless --strict).
 # Default pytest selection (pyproject.toml): tests marked "device" or "slow" are left out.
@@ -85,6 +86,8 @@ if [ -z "${VIRTUAL_ENV:-}" ]; then
   [ -f "$V/bin/activate" ] && . "$V/bin/activate"
 fi
 export VLLM_NEURON_CPU_MODE=1 NEURON_LOGICAL_NC_CONFIG=2
+export NEURON_PLATFORM_TARGET_OVERRIDE=${NEURON_PLATFORM_TARGET_OVERRIDE:-trn2}
+echo "[cpu-tests] target $NEURON_PLATFORM_TARGET_OVERRIDE"
 LOGDIR=${CPU_TESTS_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/cpu-tests.XXXXXX")}
 mkdir -p "$LOGDIR"
 PP=$ROOT

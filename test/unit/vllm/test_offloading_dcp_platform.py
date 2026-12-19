@@ -148,9 +148,11 @@ def test_nixl_and_no_connector_are_unchanged():
             id="speculative-dflash",
         ),
         pytest.param(
-            make_config(speculative=SimpleNamespace(method="dspark")),
-            "offloading with DCP .*does not support speculative decoding in this build",
-            id="dspark-with-offloading",
+            make_config(
+                extra={"xfer_mode": "async"}, speculative=SimpleNamespace(method="eagle3")
+            ),
+            "in .async. mode does not support speculative decoding",
+            id="async-with-eagle3",
         ),
     ],
 )
@@ -237,9 +239,9 @@ def test_the_platform_writes_the_resolved_mode_into_the_extra_config():
     assert config.kv_transfer_config.kv_connector_extra_config["xfer_mode"] == "sync"
 
 
-def test_dspark_with_dcp_is_still_accepted_without_a_connector_and_with_nixl(monkeypatch):
-    """Only the offloading connector refuses speculation: DSpark with DCP stays as the DSpark branch left it
-    (``_dcp_spec_allowed``), so the offload decision does not touch the DSpark legs."""
+def test_dspark_with_dcp_is_accepted_without_a_connector_with_nixl_and_with_the_host_tier(monkeypatch):
+    """DSpark with DCP stays as the DSpark branch left it (``_dcp_spec_allowed``); the host tier accepts it in the
+    sync copy mode."""
     spec = SimpleNamespace(method="dspark")
 
     def config(connector):
@@ -254,8 +256,8 @@ def test_dspark_with_dcp_is_still_accepted_without_a_connector_and_with_nixl(mon
     monkeypatch.setattr(NeuronPlatform, "_dcp_spec_allowed", classmethod(lambda cls, cfg: True))
     validate(config(None))
     validate(config("NeuronNixlConnector"))
-    with pytest.raises(ValueError, match="offloading with DCP .*speculative decoding"):
-        validate(config("NeuronOffloadingConnector"))
+    # DSpark with the offloading connector in the sync copy mode (auto resolves to sync under DCP) is accepted
+    validate(config("NeuronOffloadingConnector"))
 
 
 HAS_DSPARK_GATE = hasattr(NeuronPlatform, "_dcp_spec_allowed")
@@ -279,3 +281,24 @@ def test_the_offloading_message_names_the_method_and_the_fix(method):
     text = str(error.value)
     assert repr(method) in text
     assert "remove the CPU offloading connector" in text and "disable speculative" in text
+
+
+def test_dspark_with_the_host_tier_takes_the_sync_mode_and_refuses_async(monkeypatch):
+    monkeypatch.setattr(NeuronPlatform, "_dcp_spec_allowed", classmethod(lambda cls, cfg: True))
+    spec = SimpleNamespace(method="dspark")
+    for extra in ({}, {"xfer_mode": "auto"}, {"xfer_mode": "sync"}, {"xfer_mode": "sync", "batched_copy": True}):
+        config = make_config(extra=extra, speculative=spec)
+        config.scheduler_config.async_scheduling = False
+        validate(config)
+        assert resolve_xfer_mode(config, extra)[0] == "sync"
+    config = make_config(extra={"xfer_mode": "async"}, speculative=spec)
+    with pytest.raises(ValueError, match="in .async. mode does not support speculative decoding"):
+        validate(config)
+
+
+def test_the_host_tier_without_the_dspark_gate_still_refuses_dspark_under_dcp():
+    """The accepted combination needs the target to verify as rows; the generic DCP rule stays for the rest."""
+    config = make_config(extra={"xfer_mode": "sync"}, speculative=SimpleNamespace(method="dspark"))
+    # the Ergo registration is not loaded in this test: the DSpark gate says no
+    with pytest.raises(ValueError, match="DCP does not support speculative decoding"):
+        validate(config)

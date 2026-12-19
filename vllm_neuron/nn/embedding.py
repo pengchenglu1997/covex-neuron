@@ -43,6 +43,9 @@ class VocabDimShardedEmbedding(nn.Module):
         device: Device to place the embedding weights on.
         dtype: Data type for embedding weights.
         tp_group: Tensor parallel process group. If None, uses the world group.
+        reduce_dtype: If set, the local lookup is cast to this dtype before the
+            cross-rank sum, so the collective carries and adds in that dtype and
+            the output has it. Default None: the sum runs in the table dtype.
 
     Example:
         >>> # Create vocabulary-sharded embedding layer
@@ -67,6 +70,7 @@ class VocabDimShardedEmbedding(nn.Module):
         device=None,
         dtype=None,
         tp_group=None,
+        reduce_dtype=None,
     ):
         """
         Initialize the vocabulary-dimension sharded embedding layer.
@@ -79,6 +83,7 @@ class VocabDimShardedEmbedding(nn.Module):
             tp_group: Tensor parallel process group. Defaults to world group.
         """
         super().__init__()
+        self.reduce_dtype = reduce_dtype
 
         # Use TP group if provided, otherwise fall back to world
         # TODO: Extract this out into a utility function
@@ -242,6 +247,9 @@ class VocabDimShardedEmbedding(nn.Module):
             local_output,
             torch.zeros_like(local_output),
         )
+
+        if self.reduce_dtype is not None:
+            local_output = local_output.to(self.reduce_dtype)
 
         if self.tp_size == 1:
             return local_output

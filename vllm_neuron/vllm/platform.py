@@ -2688,7 +2688,8 @@ class NeuronPlatform(Platform):
           whatever the entries are.
         - With an FP8 cache, entries must be "sliding_window" or layer indices.
         - Only Model Runner V1 applies the flag; V2 is refused.
-        - Speculative decoding is refused: drafter layers keep the cache dtype.
+        - Speculative decoding is refused: drafter layers keep the cache dtype. DSpark keeps
+          no layer in this cache and is accepted with VLLM_NEURON_DSPARK_STACK=1.
         - With DCP > 1, the "uni" executor and an explicit
           --cp-kv-cache-interleave-size are refused. The engine core sets
           ``cache_config.block_size`` to the smallest group block size (16)
@@ -2724,11 +2725,15 @@ class NeuronPlatform(Platform):
                 f"{flag} is implemented only on Neuron Model Runner V1. Unset "
                 "VLLM_USE_V2_MODEL_RUNNER, or drop the flag."
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
+        from vllm_neuron.utils import dspark_stack
+
+        speculative = getattr(vllm_config, "speculative_config", None)
+        if speculative is not None and not dspark_stack.covers(speculative):
             raise ValueError(
                 f"{flag} is not supported with speculative decoding on Neuron: "
                 "drafter layers keep the --kv-cache-dtype cache. Drop the flag or "
-                "the speculative config."
+                "the speculative config. (DSpark has no layer in this cache: it runs with "
+                f"the flag when {dspark_stack.ENV}=1.)"
             )
         parallel_config = vllm_config.parallel_config
         dcp_size = parallel_config.decode_context_parallel_size
@@ -2758,8 +2763,9 @@ class NeuronPlatform(Platform):
         """Refuse VLLM_NEURON_KV_SPLIT_POOL=1 with a configuration it cannot serve.
 
         The split pool (see ``patches/split_kv_pool_patch.py``) needs FP8 global layers
-        with BF16 sliding layers, and refuses a KV connector (offloading, NIXL), Model
-        Runner V2 and speculative decoding. With the flag unset this does nothing.
+        with BF16 sliding layers. It covers the CPU offloading connector (sync copy mode,
+        DCP above 1) and refuses any other KV connector (NIXL), Model Runner V2 and
+        speculative decoding. With the flag unset this does nothing.
 
         Raises:
             ValueError: For any refused case, with the cause.
@@ -2781,28 +2787,80 @@ class NeuronPlatform(Platform):
         rows, ``max_num_seqs * (K + 1)``, so a large batch gets a smaller K
         (``vllm_neuron/vllm/spec_decode/dspark.py``).
         """
+        from vllm_neuron.vllm.spec_decode import dspark_rows
+
+        rows_on = dspark_rows.validate_config(vllm_config)
         spec = vllm_config.speculative_config
         if spec is None or getattr(spec, "method", None) != "dspark":
             return
         from vllm_neuron.vllm.spec_decode.dflash import dflash_checkpoint_block_size
         from vllm_neuron.vllm.spec_decode.dspark import dspark_num_speculative_tokens
 
-        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        from vllm_neuron import envs
+        from vllm_neuron.vllm.spec_decode.dspark import parse_k_table
+
+        # With a row budget, the verify rows do not grow with max_num_seqs: K stays what the checkpoint gives.
+        max_num_seqs = 1 if rows_on else vllm_config.scheduler_config.max_num_seqs
+        table_text = envs.VLLM_NEURON_DSPARK_K_TABLE
+        k_table = parse_k_table(table_text) if table_text else None
+        block_size = dflash_checkpoint_block_size(spec.draft_model_config.hf_config)
         k = dspark_num_speculative_tokens(
-            spec.num_speculative_tokens,
-            dflash_checkpoint_block_size(spec.draft_model_config.hf_config),
-            max_num_seqs,
+            spec.num_speculative_tokens, block_size, max_num_seqs
         )
-        if k != spec.num_speculative_tokens:
-            logger.warning(
-                "DSpark: num_speculative_tokens %s -> %d, so that max_num_seqs=%d "
-                "verifies at most 256 tokens per step.",
-                spec.num_speculative_tokens,
-                k,
-                max_num_seqs,
-            )
-            spec.num_speculative_tokens = k
+        k_fitted = dspark_num_speculative_tokens(
+            spec.num_speculative_tokens, block_size, max_num_seqs, k_table
+        )
+        if k_fitted != spec.num_speculative_tokens:
+            if k_fitted != k:
+                logger.warning(
+                    "DSpark: num_speculative_tokens %s -> %d from VLLM_NEURON_DSPARK_K_TABLE=%r "
+                    "for max_num_seqs=%d.",
+                    spec.num_speculative_tokens,
+                    k_fitted,
+                    table_text,
+                    max_num_seqs,
+                )
+            else:
+                logger.warning(
+                    "DSpark: num_speculative_tokens %s -> %d, so that max_num_seqs=%d "
+                    "verifies at most 256 tokens per step.",
+                    spec.num_speculative_tokens,
+                    k_fitted,
+                    max_num_seqs,
+                )
+            spec.num_speculative_tokens = k_fitted
+        cls._fit_dspark_verify_buckets(vllm_config)
         cls._fit_dspark_synthetic_acceptance(vllm_config)
+
+    @classmethod
+    def _fit_dspark_verify_buckets(cls, vllm_config) -> None:
+        """With VLLM_NEURON_DSPARK_VERIFY_BUCKETS=1, add the small request buckets to an explicit
+        ``num_seqs_buckets`` list (see ``verify_row_buckets``). No list in the config: the defaults are
+        powers of two already, and nothing changes. Both the scheduler and the runner read the list
+        from ``additional_config``, so one edit here reaches both."""
+        from vllm_neuron import envs
+        from vllm_neuron.vllm.spec_decode.dspark import verify_row_buckets
+
+        if not envs.VLLM_NEURON_DSPARK_VERIFY_BUCKETS:
+            return
+        neuron_config = (vllm_config.additional_config or {}).get("neuron_config") or {}
+        buckets = neuron_config.get("num_seqs_buckets")
+        if not buckets:
+            return
+        spec = vllm_config.speculative_config
+        wanted = verify_row_buckets(
+            list(buckets),
+            spec.num_speculative_tokens,
+            vllm_config.scheduler_config.max_num_seqs,
+        )
+        if wanted != list(buckets):
+            logger.info(
+                "DSpark: num_seqs_buckets %s -> %s (VLLM_NEURON_DSPARK_VERIFY_BUCKETS=1: verify steps of at "
+                "most 64 rows get their own graphs; each bucket is more graphs to compile and load).",
+                list(buckets),
+                wanted,
+            )
+            neuron_config["num_seqs_buckets"] = wanted
 
     @classmethod
     def _fit_dspark_synthetic_acceptance(cls, vllm_config) -> None:
@@ -2953,7 +3011,7 @@ class NeuronPlatform(Platform):
         # verify with a different row layout, and none was checked with the host tier.
         # Whether DCP itself allows DSpark on this target is the check further down in
         # _validate_dcp_config; this one only keeps the other methods out of the
-        # offloading configuration.
+        # offloading configuration. Under DCP the copy mode "auto" resolves to sync.
         speculative_config = getattr(vllm_config, "speculative_config", None)
         method = getattr(speculative_config, "method", None)
         if speculative_config is not None and method != "dspark":
@@ -2963,19 +3021,9 @@ class NeuronPlatform(Platform):
                 "remove the CPU offloading connector (kv_transfer_config or "
                 "--kv-offloading-size), or disable speculative decoding."
             )
-        # The method-specific refusals above come first so each configuration gets the most specific message;
-        # what is left (DSpark, with the sync or the async copy mode) is refused by the batch decision below.
-        if vllm_config.speculative_config is not None:
-            # Decision of the device batch of 2026-12-15 (offload plan section 5, item 2): the connector copies
-            # blocks of the target's groups only; a speculative verify step writes K/V of draft rows that a
-            # rejection leaves behind, and the DSpark draft ring is per-request state no connector job knows.
-            # Neither is covered by a test, so offloading stays BF16 and without speculation.
-            raise ValueError(
-                f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) does not support "
-                "speculative decoding in this build: DCP does not support speculative decoding together with a KV "
-                "connector (the connector's tests cover plain decode only). Drop the speculative config or the "
-                "offloading connector."
-            )
+        # DSpark with the sync copy mode is allowed: test_offloading_dcp_spec.py runs the scheduler and the host
+        # manager with drafts that cross block boundaries and are rejected, and checks that only confirmed full
+        # blocks are stored. The explicit async mode with any speculative method was refused above.
         parallel_config = vllm_config.parallel_config
         for name, label in (
             ("pipeline_parallel_size", "pipeline parallelism"),

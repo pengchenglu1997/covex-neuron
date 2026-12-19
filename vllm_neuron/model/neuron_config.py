@@ -166,6 +166,11 @@ class NeuronConfig:
     # (batch_bucket, ctx_bucket) pair plus a max_model_len fallback NEFF.
     # See docs/design/vllm/decode-context-length-bucketing.md.
     decode_context_length_buckets: list[int] | None = None
+    # The (batch, ctx) decode graphs to build, as [batch, ctx] pairs. None builds every
+    # batch bucket x every context bucket. A pair left out runs the next larger context
+    # named for the same batch bucket. Needs decode_context_length_buckets. Ends in
+    # _buckets, so the compile-cache fingerprint hashes it.
+    decode_grid_buckets: list[list[int]] | None = None
     # Structured outputs are request-level. Keep this disabled by default for
     # SO-off perf mode. Set true for servers that need to accept SO requests.
     enable_structured_outputs: bool = False
@@ -284,6 +289,7 @@ class NeuronConfig:
             decode_context_length_buckets=config_dict.get(
                 "decode_context_length_buckets"
             ),
+            decode_grid_buckets=config_dict.get("decode_grid_buckets"),
             enable_structured_outputs=config_dict.get(
                 "enable_structured_outputs", False
             ),

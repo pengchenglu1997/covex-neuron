@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import logging
 import math
+import os
 import nki
 import torch
 
@@ -721,13 +722,24 @@ def _get_cp_seg_size(seq_len: int) -> int:
     evenly divides ``seq_len`` is valid. We return the largest such size to
     minimize the number of chunks (fewer collective/merge iterations).
 
+    ``VLLM_NEURON_CP_SEG_MAX`` (tokens, 0: no limit) asks for the largest size up to
+    that limit instead. The DMA descriptors of the kernel grow with the segment, and
+    their rings take device memory, so a smaller segment trades one more pass over
+    the prior context for memory. A limit that no size meets takes the smallest size
+    that divides ``seq_len``.
+
     Returns 0 if no supported segment size divides ``seq_len``, in which case the
     kernel is ineligible and the caller falls back to the torch impl.
     """
+    limit = int(os.environ.get("VLLM_NEURON_CP_SEG_MAX", "0") or 0)
+    # Plain loop: the model is traced by torch.compile, which does not take max(..., default=...).
+    best = 0
     for size in sorted(SUPPORTED_KV_SEGMENT_SIZES, reverse=True):
         if seq_len >= size and seq_len % size == 0:
-            return size
-    return 0
+            best = size
+            if limit <= 0 or size <= limit:
+                break
+    return best
 
 
 def _needs_packed_fp8_kvp_kernel(

@@ -72,6 +72,7 @@ class _Table:
             gpu=torch.zeros(4096, dtype=torch.int64),
             cpu=torch.zeros(4096, dtype=torch.int64),
         )
+        self.block_table = SimpleNamespace(gpu=torch.zeros(n, 4, dtype=torch.int32))
         self._n = n
 
     def get_device_tensor(self, n):
@@ -90,6 +91,7 @@ def _runner():
         device="cpu",
         kv_cache_config=SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["l"], spec)]),
         input_batch=SimpleNamespace(block_table=[_Table(2)]),
+        _derived_tensors=lambda *args: None,  # VLLM_NEURON_SPEC_PREP_CACHE: nothing to reuse in this stand-in
     )
 
 

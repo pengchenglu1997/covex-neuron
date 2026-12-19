@@ -332,17 +332,21 @@ def test_verify_step_is_measured_as_a_decode_step(model_dir):  # noqa: F811
 @pytest.mark.parametrize(
     "prefill_s, decode_s, target_ms, floor, want",
     [
-        # (1 x 0.5 + M x 0.1) / M <= 0.3 -> M >= 2.5 -> 3
-        (0.5, 0.1, 300, 1, 3),
+        # every verify step gives 2 tokens (one draft right):
+        # (1 x 0.5 + M x 0.1) / (2 x M) <= 0.15 -> M >= 2.5 -> 3
+        (0.5, 0.1, 150, 1, 3),
+        # the same target per step, not per token, would give 5
+        (0.5, 0.1, 200, 1, 2),
         # target far above: the floor holds
         (0.5, 0.1, 2000, 2, 2),
-        # target below a decode step: 0.5 / (0.25 x 0.1) = 20 -> cap 16
-        (0.5, 0.1, 50, 1, 16),
+        # target below a decode step's time per token: 0.5 / (0.25 x 0.1) = 20 -> cap 16
+        (0.5, 0.1, 40, 1, 16),
     ],
 )
 def test_m_follows_measured_step_times_with_speculation(
-    model_dir, async_scheduling, prefill_s, decode_s, target_ms, floor, want  # noqa: F811
+    model_dir, monkeypatch, async_scheduling, prefill_s, decode_s, target_ms, floor, want  # noqa: F811
 ):
+    monkeypatch.setitem(globals(), "RIGHT_PATTERN", (1,))
     reqs = {f"d{i}": (32, 400) for i in range(3)}
     reqs["long"] = (CHUNK * 4, 4)
     s = make_scheduler(
@@ -358,7 +362,7 @@ def test_m_follows_measured_step_times_with_speculation(
     run = Run(s, first, True, depth=2 if async_scheduling else 1)
     run.clock = StepClock(s, run.dev, prefill_s, decode_s)
     run.depth = 1
-    while not all(len(run.dev.seq.get(r, [])) > 4 for r in first):
+    while not all(len(run.dev.seq.get(r, [])) > 60 for r in first):
         out = s.schedule()
         run.clock.start(out)
         ids, sampled, _ = run.dev.execute(out, check_drafts=not async_scheduling)
@@ -387,6 +391,7 @@ def test_m_follows_measured_step_times_with_speculation(
     assert run.dev.verify_steps > 0
     assert s._step_time_ema["prefill"] == pytest.approx(prefill_s)
     assert s._step_time_ema["decode"] == pytest.approx(decode_s)
+    assert s._decode_tokens_ema == pytest.approx(2.0, abs=0.01)
 
 
 @pytest.mark.parametrize(

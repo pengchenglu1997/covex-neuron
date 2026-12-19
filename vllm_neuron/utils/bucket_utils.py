@@ -11,6 +11,8 @@ compiled model execution :
 import logging
 from typing import Any
 
+from vllm_neuron import envs
+
 logger = logging.getLogger(__name__)
 
 
@@ -426,7 +428,90 @@ def resolve_num_batched_tokens_buckets(
             max_num_batched_tokens, step=default_step
         )
 
+    tails = parse_tail_buckets(envs.VLLM_NEURON_PREFILL_TAIL_BUCKETS)
+    if tails:
+        buckets = add_tail_buckets(buckets, tails, dcp_stride)
+
     return align_prefill_buckets_for_dcp(buckets, dcp_stride)
+
+
+def parse_tail_buckets(raw: str | None) -> list[int]:
+    """Parse ``VLLM_NEURON_PREFILL_TAIL_BUCKETS``: comma separated row counts, e.g. ``"512,1024"``.
+
+    Args:
+        raw: The raw value, or None / empty for no tail buckets.
+
+    Returns:
+        The sizes, ascending and without repeats.
+
+    Raises:
+        ValueError: An entry is not a positive integer.
+
+    Example:
+        >>> parse_tail_buckets("1024, 512")
+        [512, 1024]
+        >>> parse_tail_buckets(None)
+        []
+    """
+    if raw is None or not raw.strip():
+        return []
+    sizes = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part.isdigit() or int(part) <= 0:
+            raise ValueError(
+                f"VLLM_NEURON_PREFILL_TAIL_BUCKETS={raw!r}: {part!r} is not a "
+                "positive integer"
+            )
+        sizes.add(int(part))
+    return sorted(sizes)
+
+
+def add_tail_buckets(
+    buckets: list[int], tails: list[int], dcp_stride: int = 1
+) -> list[int]:
+    """Add small prefill row buckets beside the configured ones.
+
+    A tail bucket lets the last, short chunk of a prompt run in the smallest
+    bucket that holds it. Every tail must be smaller than the largest bucket,
+    a multiple of 128 (the attention kernel tiles Q over 128 partitions) and a
+    multiple of ``dcp_stride`` (DCP prefill splits the rows by it). An entry that
+    breaks one of these raises: a tail asked for must not vanish quietly.
+
+    Args:
+        buckets: Resolved prefill buckets, ascending, the last one the largest.
+        tails: Tail sizes to add (see :func:`parse_tail_buckets`).
+        dcp_stride: DCP size times the block size, or 1 without DCP.
+
+    Returns:
+        The ascending union of ``buckets`` and ``tails``.
+
+    Raises:
+        ValueError: A tail is not below the largest bucket, or not a multiple of
+            128 or of ``dcp_stride``.
+
+    Example:
+        >>> add_tail_buckets([2048], [512, 1024], dcp_stride=256)
+        [512, 1024, 2048]
+        >>> add_tail_buckets([512, 2048], [512, 1024])
+        [512, 1024, 2048]
+    """
+    largest = buckets[-1]
+    for tail in tails:
+        if tail >= largest:
+            raise ValueError(
+                f"tail bucket {tail} must be below the largest prefill bucket {largest}"
+            )
+        if tail % _ATTENTION_KERNEL_PMAX != 0:
+            raise ValueError(
+                f"tail bucket {tail} must be a multiple of {_ATTENTION_KERNEL_PMAX}"
+            )
+        if dcp_stride > 1 and tail % dcp_stride != 0:
+            raise ValueError(
+                f"tail bucket {tail} must be a multiple of the DCP shard stride "
+                f"{dcp_stride} (decode_context_parallel_size * block_size)"
+            )
+    return sorted(set(buckets) | set(tails))
 
 
 def validate_num_seqs_buckets(
@@ -579,6 +664,26 @@ def segmented_prefill_supports_q_len(q_len: int) -> bool:
     return q_len % _ATTENTION_KERNEL_PMAX == 0
 
 
+def flat_decode_requested() -> bool:
+    """True when ``VLLM_NEURON_ERGO_DECODE_FLAT`` is on (1, true or yes).
+
+    The Ergo decode graph then does not depend on the context length, so the runner drops
+    ``decode_context_length_buckets`` and compiles one decode graph per batch size at
+    ``max_model_len``. Off by default.
+
+    Example:
+        >>> flat_decode_requested()  # doctest: +SKIP
+        False
+    """
+    import os
+
+    return os.environ.get("VLLM_NEURON_ERGO_DECODE_FLAT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def validate_decode_context_length_buckets(
     buckets: Any,
     max_model_len: int,
@@ -642,6 +747,118 @@ def validate_decode_context_length_buckets(
             )
 
     return buckets
+
+
+def validate_decode_grid_buckets(
+    grid: Any,
+    num_seqs_buckets: list[int],
+    decode_context_length_buckets: list[int] | None,
+    max_model_len: int,
+) -> list[list[int]]:
+    """Validate ``decode_grid_buckets``: the (batch, context) decode graphs to build.
+
+    Without it every batch bucket is paired with every context bucket and
+    ``max_model_len``. With it only the named pairs are compiled and loaded; a
+    step whose pair is not named runs the same batch bucket's next larger named
+    context (see :func:`resolve_decode_ctx`). That fallback must always exist,
+    so every batch bucket has to name its ``max_model_len`` pair.
+
+    Args:
+        grid: List of ``[batch_bucket, ctx_bucket]`` pairs.
+        num_seqs_buckets: The resolved decode batch buckets.
+        decode_context_length_buckets: The configured context buckets; the
+            grid needs them, since without them decode has no context axis.
+        max_model_len: The implicit largest context bucket.
+
+    Returns:
+        The pairs, sorted by batch then context.
+
+    Raises:
+        ValueError: A pair is malformed or repeated, names a bucket that is not
+            configured, or a batch bucket has no ``max_model_len`` pair.
+
+    Example:
+        >>> validate_decode_grid_buckets([[1, 4096], [1, 8192], [2, 8192]], [1, 2], [4096], 8192)
+        [[1, 4096], [1, 8192], [2, 8192]]
+    """
+    name = "decode_grid_buckets"
+    if decode_context_length_buckets is None:
+        raise ValueError(
+            f"{name} needs decode_context_length_buckets: without a context axis "
+            "there is one graph per batch bucket and nothing to choose."
+        )
+    if not isinstance(grid, list) or not grid:
+        raise ValueError(f"{name} must be a non-empty list of [batch, ctx] pairs")
+    ctx_allowed = set(decode_context_length_buckets) | {max_model_len}
+    pairs: set[tuple[int, int]] = set()
+    for i, pair in enumerate(grid):
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in pair)
+        ):
+            raise ValueError(f"{name}[{i}] must be a [batch, ctx] pair of integers, got {pair!r}")
+        batch, ctx = pair
+        if batch not in num_seqs_buckets:
+            raise ValueError(
+                f"{name}[{i}]: batch {batch} is not in num_seqs_buckets {num_seqs_buckets}"
+            )
+        if ctx not in ctx_allowed:
+            raise ValueError(
+                f"{name}[{i}]: ctx {ctx} is not in decode_context_length_buckets "
+                f"{decode_context_length_buckets} or max_model_len {max_model_len}"
+            )
+        if (batch, ctx) in pairs:
+            raise ValueError(f"{name}[{i}]: pair {[batch, ctx]} is listed twice")
+        pairs.add((batch, ctx))
+    for batch in num_seqs_buckets:
+        if (batch, max_model_len) not in pairs:
+            raise ValueError(
+                f"{name} must name [{batch}, {max_model_len}]: it is the graph a "
+                f"batch of {batch} falls back to when its context outgrows the smaller ones"
+            )
+    return [list(p) for p in sorted(pairs)]
+
+
+def resolve_decode_ctx(grid: list[list[int]] | None, batch_bucket: int, ctx_bucket: int) -> int:
+    """The context bucket a decode step of ``batch_bucket`` rows runs.
+
+    ``ctx_bucket`` is what the step needs (the smallest configured bucket that
+    holds its longest context). With no grid, or a batch bucket the grid does
+    not know, that is the answer. With a grid it is the smallest context named
+    for this batch bucket that is at least ``ctx_bucket``: a pair left out of
+    the grid runs the larger graph that is loaded, never a new compile.
+
+    Args:
+        grid: Validated ``decode_grid_buckets``, or None.
+        batch_bucket: The padded decode batch of the step.
+        ctx_bucket: The context bucket the step needs.
+
+    Returns:
+        The context bucket of a loaded graph.
+
+    Raises:
+        ValueError: The grid has no pair of this batch bucket at or above
+            ``ctx_bucket`` (it cannot happen after validation, which requires
+            the ``max_model_len`` pair of every batch bucket).
+
+    Example:
+        >>> resolve_decode_ctx([[1, 4096], [1, 8192], [2, 8192]], 2, 4096)
+        8192
+        >>> resolve_decode_ctx(None, 2, 4096)
+        4096
+    """
+    if not grid:
+        return ctx_bucket
+    named = sorted(c for b, c in grid if b == batch_bucket)
+    if not named:
+        return ctx_bucket
+    for c in named:
+        if c >= ctx_bucket:
+            return c
+    raise ValueError(
+        f"decode_grid_buckets has no graph of batch {batch_bucket} with context >= {ctx_bucket}"
+    )
 
 
 # =============================================================================

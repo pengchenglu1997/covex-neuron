@@ -51,9 +51,16 @@ class SpecRig(SchedulerRig):
     ``num_computed_tokens`` back by the rest, as for DSpark.
     """
 
-    def __init__(self, *args, k: int = 7, accepted=(0, 3, 7, 1, 5), **kwargs):
+    def __init__(
+        self, *args, k: int = 7, accepted=(0, 3, 7, 1, 5), commit_rejected=False, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.k = k
+        # Planted fault only: the runner commits the rejected drafts as output tokens.
+        self.commit_rejected = commit_rejected
+        # (request id, group, chunk index, the token ids the chunk covers) of each store job.
+        self.stored_tokens: list[tuple[str, int, int, list[int]]] = []
+        self._seen: dict[str, list[int]] = {}
         self._accepted = list(accepted)
         self._step_no = 0
         # (request id, group, chunk index, chunk end, step number) of each store job.
@@ -106,8 +113,17 @@ class SpecRig(SchedulerRig):
                         self.store_log.append(
                             (job.req_id, group_index, chunk_index, end, self._step_no)
                         )
-                        request = self.scheduler.requests[job.req_id]
-                        if end > request.num_tokens:
+                        request = self.scheduler.requests.get(job.req_id)
+                        # A finished request is gone from the scheduler: use the tokens seen when it ended.
+                        tokens = (
+                            list(request.all_token_ids)
+                            if request is not None
+                            else self._seen[job.req_id]
+                        )
+                        self.stored_tokens.append(
+                            (job.req_id, group_index, chunk_index, tokens[end - per_chunk : end])
+                        )
+                        if request is not None and end > request.num_tokens:
                             self.build_violations.append(
                                 (job.req_id, group_index, chunk_index, end)
                             )
@@ -128,7 +144,10 @@ class SpecRig(SchedulerRig):
                 )
                 self.spec_steps += 1
                 self.rejected += len(drafts) - accepted
-                sampled.append([SAMPLED_TOKEN] * (1 + accepted))
+                tokens = [SAMPLED_TOKEN] * (1 + accepted)
+                if self.commit_rejected:
+                    tokens += [DRAFT_TOKEN] * (len(drafts) - accepted)
+                sampled.append(tokens)
             else:
                 sampled.append([SAMPLED_TOKEN] if done_prefill else [])
         output = ModelRunnerOutput(
@@ -147,6 +166,10 @@ class SpecRig(SchedulerRig):
                 ),
             ),
         )
+        for req_id, tokens in zip(req_ids, sampled):
+            self._seen[req_id] = list(requests[req_id].all_token_ids) + [
+                t for t in tokens if t != -1
+            ]
         self.scheduler.update_from_output(scheduler_output, output)
         for req_id, group_index, chunk_index, end in step_chunks:
             request = requests.get(req_id)
@@ -226,3 +249,24 @@ def test_hit_followed_by_speculative_decode_runs_to_the_end(geometry):
     extended = rig.serve(longer, max_tokens=4)
     (lookup,) = rig.lookups_of(extended)
     assert lookup[2] % ALIGN == 0 and lookup[2] >= (300 - 1) // ALIGN * ALIGN
+
+
+def test_no_stored_chunk_holds_a_rejected_draft_token(geometry):
+    """Drafts are the token DRAFT_TOKEN and every accepted position becomes SAMPLED_TOKEN, so a stored chunk that
+    covers a DRAFT_TOKEN holds KV of a rejected draft."""
+    rig = SpecRig(geometry, cpu_bytes_to_use=8 << 20, accepted=(0, 7, 2, 0, 4))
+    request = rig.serve(prompt(21, 300), max_tokens=150)
+    assert rig.rejected > 10 and rig.stored_tokens
+    assert all(DRAFT_TOKEN not in tokens for *_, tokens in rig.stored_tokens)
+    assert DRAFT_TOKEN not in request.all_token_ids
+
+
+def test_planted_commit_of_rejected_drafts_is_caught(geometry):
+    """Planted fault (run once, seen to fail the check above): the runner keeps the rejected drafts as output
+    tokens, so full blocks that hold them get a key and are stored. The check of the test above must see it."""
+    rig = SpecRig(
+        geometry, cpu_bytes_to_use=8 << 20, accepted=(0, 7, 2, 0, 4), commit_rejected=True
+    )
+    rig.serve(prompt(21, 300), max_tokens=150)
+    assert rig.rejected > 10
+    assert any(DRAFT_TOKEN in tokens for *_, tokens in rig.stored_tokens)

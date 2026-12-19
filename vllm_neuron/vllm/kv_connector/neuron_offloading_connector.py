@@ -311,6 +311,49 @@ class NeuronOffloadingWorkerMetadata(OffloadingWorkerMetadata):
         )
 
 
+@dataclass
+class _PooledKVCaches(CanonicalKVCaches):
+    """``CanonicalKVCaches`` of a KV cache with more than one block pool (the split pool).
+
+    ``region_pools`` is the pool of each region (0 global, 1 sliding), in region order.
+    ``group_offsets`` is, per offloaded group, the offset of its pool's unique block ids
+    (see ``split_kv_pool_patch``). Without a split both are None and nothing changes.
+    """
+
+    region_pools: list[int] | None = None
+    group_offsets: tuple[int, ...] | None = None
+
+
+def host_slots(kv_caches) -> tuple[list[int], list[int]]:
+    """Which host tensor each region copies to: ``(slot of each region, page bytes of each slot)``.
+
+    Without pools every region has a slot of its own. With the split pool a chunk is a
+    block of one group, so it fills the regions of its own pool only, and the n-th region
+    of one pool shares its host tensor with the n-th region of the other when their pages
+    are equal: a chunk of either pool takes the same bytes, and the host tier is no
+    larger than the one of an unsplit cache.
+    """
+    tensors = kv_caches.tensors
+    pools = getattr(kv_caches, "region_pools", None)
+    if pools is None:
+        return list(range(len(tensors))), [tensor.page_size_bytes for tensor in tensors]
+    slot_of: list[int] = []
+    pages: list[int] = []
+    by_rank: dict[tuple[int, int], int] = {}
+    next_rank: dict[tuple[int, int], int] = {}
+    for tensor, pool in zip(tensors, pools):
+        page = tensor.page_size_bytes
+        rank = next_rank.get((pool, page), 0)
+        next_rank[(pool, page)] = rank + 1
+        slot = by_rank.get((page, rank))
+        if slot is None:
+            slot = len(pages)
+            pages.append(page)
+            by_rank[(page, rank)] = slot
+        slot_of.append(slot)
+    return slot_of, pages
+
+
 def _requested_xfer_mode(extra_config: dict | None = None) -> str:
     """The copy mode asked for: ``auto`` (the default), ``sync`` or ``async``.
 
@@ -1277,9 +1320,17 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         self._refs_per_group = kv_caches.group_data_refs
         self._device_tensors: list[torch.Tensor] = []
         self._host_tensors: list[torch.Tensor] = []
+        # Per offloaded group, the offset of its pool's unique block ids (split pool),
+        # or None: the block ids of a job are then the device's own.
+        self._group_offsets: tuple[int, ...] | None = getattr(
+            kv_caches, "group_offsets", None
+        )
+        # Regions of the two pools of a split cache share host tensors (host_slots).
+        slot_of_region, _ = host_slots(kv_caches)
+        host_by_slot: dict[int, torch.Tensor] = {}
         host_bytes = 0
         max_page = 0
-        for kv_cache_tensor in kv_caches.tensors:
+        for region_index, kv_cache_tensor in enumerate(kv_caches.tensors):
             page = kv_cache_tensor.page_size_bytes
             device_tensor = kv_cache_tensor.tensor
             if device_tensor.dtype != torch.int8 or device_tensor.ndim != 2:
@@ -1297,9 +1348,13 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
             # Not resident until populate_host_tier, after warmup: the compile's
             # host memory peak then comes before the tier. The manager loads only
             # a block whose store completed, so the unfilled pages are never read.
-            host_tensor = _empty_unfilled((num_cpu_blocks, page))
+            slot = slot_of_region[region_index]
+            host_tensor = host_by_slot.get(slot)
+            if host_tensor is None:
+                host_tensor = _empty_unfilled((num_cpu_blocks, page))
+                host_by_slot[slot] = host_tensor
+                host_bytes += num_cpu_blocks * page
             self._host_tensors.append(host_tensor)
-            host_bytes += num_cpu_blocks * page
             max_page = max(max_page, page)
 
         # Sync mode: one staging buffer serves both directions: a run of
@@ -1404,7 +1459,8 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         pages, and ``mlock`` faults every page in, so async mode and batched sync
         mode lock it (``_mlock``).
         """
-        for host_tensor in self._host_tensors:
+        # A host tensor that two regions share is made resident once.
+        for host_tensor in {id(t): t for t in self._host_tensors}.values():
             if self.locks_host_memory:
                 _mlock(host_tensor, "the CPU offloading host tier")
             else:
@@ -2463,10 +2519,39 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
                 self._finished.append(result)
             self._outstanding.discard(job.job_id)
 
+    def _pool_ids(self, spec: GPULoadStoreSpec) -> GPULoadStoreSpec:
+        """The job's device blocks in each pool's own numbering.
+
+        Under the split pool the scheduler side names blocks by unique id (global ids as
+        they are, sliding ids plus G). Each group's ids are turned back with its pool's
+        offset, so the copy reads the right pool's regions. Without a split the spec
+        is returned as it is. An id that is not a unique id of its group's pool raises.
+        """
+        offsets = self._group_offsets
+        if not offsets or not any(offsets):
+            return spec
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import raw_block_id
+
+        if len(spec.group_sizes) != len(offsets):
+            raise ValueError(
+                f"transfer covers {len(spec.group_sizes)} KV cache groups but the pool "
+                f"offsets cover {len(offsets)}"
+            )
+        ids: list[int] = []
+        position = 0
+        for offset, size in zip(offsets, spec.group_sizes):
+            ids.extend(
+                raw_block_id(offset, int(block))
+                for block in spec.block_ids[position : position + size]
+            )
+            position += size
+        return GPULoadStoreSpec(ids, spec.group_sizes, spec.block_indices)
+
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
+        src_spec = self._pool_ids(src_spec)
         if self.xfer_mode == "async":
             return self._nrta_enqueue(job_id, src_spec, dst_spec.block_ids, True)
         return self._transfer(job_id, src_spec, dst_spec.block_ids, to_host=True)
@@ -2475,6 +2560,7 @@ class NeuronCPUOffloadingWorker(OffloadingWorker):
         self, job_id: int, src_spec: LoadStoreSpec, dst_spec: GPULoadStoreSpec
     ) -> bool:
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
+        dst_spec = self._pool_ids(dst_spec)
         if self.xfer_mode == "async":
             return self._nrta_enqueue(job_id, dst_spec, src_spec.block_ids, False)
         return self._transfer(job_id, dst_spec, src_spec.block_ids, to_host=False)
@@ -2743,7 +2829,8 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
         """
         if not kv_caches.tensors:
             return
-        device_blocks = kv_caches.tensors[0].tensor.shape[0]
+        # The largest region: the global pool when the cache is split.
+        device_blocks = max(tensor.tensor.shape[0] for tensor in kv_caches.tensors)
         if self.num_chunks > device_blocks:
             return
         tokens_per_block = self.full_attention_tokens_per_block
@@ -2797,7 +2884,8 @@ class NeuronCPUOffloadingSpec(CPUOffloadingSpec):
         )
         self._check_ranks_agree(fraction)
         nrta = self.locks_host_memory
-        page_bytes = sum(tensor.page_size_bytes for tensor in kv_caches.tensors)
+        # One host page per slot: the regions of the two pools of a split cache share them.
+        page_bytes = sum(host_slots(kv_caches)[1])
         tier_bytes = self.num_chunks * page_bytes
         max_page = max(
             (tensor.page_size_bytes for tensor in kv_caches.tensors), default=0
@@ -3342,14 +3430,15 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         kv_cache_config = self.kv_cache_config
-        from vllm_neuron.vllm.patches.split_kv_pool_patch import is_split_config
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import (
+            group_pool_offsets,
+            is_split_config,
+        )
 
-        if is_split_config(kv_cache_config):
-            raise RuntimeError(
-                "CPU KV offloading does not support the split KV pool "
-                "(VLLM_NEURON_KV_SPLIT_POOL=1): the global and the sliding pool both "
-                "number their block ids from 0, and offloading addresses one id space."
-            )
+        # Split pool: the global and the sliding groups have their own block pools (their
+        # own block counts and buffers), and the scheduler side names their blocks by
+        # unique id. Without it there is one pool of ``num_blocks`` ids.
+        split = is_split_config(kv_cache_config)
         num_blocks = kv_cache_config.num_blocks
         # The scheduler side builds its transfer specs over these groups only.
         offloaded_group_ids = get_offloading_group_ids(kv_cache_config)
@@ -3361,7 +3450,11 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
         # layer_name -> (K region, V region), plus that layer's region page size
         layer_regions: dict[str, tuple[torch.Tensor, ...]] = {}
         region_page_size: dict[str, int] = {}
-        for kv_cache_group in offloaded_groups:
+        layer_pool: dict[str, int] = {}
+        for group_id, kv_cache_group in zip(offloaded_group_ids, offloaded_groups):
+            pool = 1 if split and group_id in kv_cache_config.sliding_group_ids else 0
+            if split:
+                num_blocks = kv_cache_config.pool_num_blocks(group_id)
             group_kv_cache_spec = kv_cache_group.kv_cache_spec
             if isinstance(group_kv_cache_spec, UniformTypeKVCacheSpecs):
                 per_layer_specs = group_kv_cache_spec.kv_cache_specs
@@ -3428,11 +3521,13 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
                     )
                 layer_regions[layer_name] = tuple(regions)
                 region_page_size[layer_name] = slab_page
+                layer_pool[layer_name] = pool
 
         # Layers whose K (or V) slab aliases the same bytes share one region.
         block_tensors: list[CanonicalKVCacheTensor] = []
         layer_data_refs: dict[str, list[CanonicalKVCacheRef]] = {}
         region_index: dict[tuple[int, tuple[int, ...]], int] = {}
+        region_pools: list[int] = []
         for layer_name, regions in layer_regions.items():
             slab_page = region_page_size[layer_name]
             refs: list[CanonicalKVCacheRef] = []
@@ -3445,6 +3540,12 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
                     )
                     index = len(block_tensors) - 1
                     region_index[key] = index
+                    region_pools.append(layer_pool[layer_name])
+                elif region_pools[index] != layer_pool[layer_name]:
+                    raise ValueError(
+                        f"{layer_name}: its bytes are shared with a layer of the other "
+                        "block pool; the split pool gives each pool its own buffers"
+                    )
                 refs.append(
                     CanonicalKVCacheRef(
                         tensor_idx=index,
@@ -3464,20 +3565,26 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
                 group_refs += layer_data_refs[layer_name]
             group_data_refs.append(group_refs)
 
+        pooled = _PooledKVCaches(tensors=block_tensors, group_data_refs=group_data_refs)
+        if split:
+            all_offsets = group_pool_offsets(kv_cache_config)
+            pooled.region_pools = region_pools
+            pooled.group_offsets = tuple(all_offsets[gid] for gid in offloaded_group_ids)
         logger.info(
             "Neuron offloading registration: %d layers -> %d regions, "
-            "num_blocks=%d, region page=%d B, %d B per chunk, dcp=%d",
+            "num_blocks=%s, region page=%d B, %d B per chunk, dcp=%d",
             len(layer_regions),
             len(block_tensors),
-            num_blocks,
+            f"{kv_cache_config.num_blocks} global + "
+            f"{kv_cache_config.sliding_num_blocks} sliding (split pool)"
+            if split
+            else kv_cache_config.num_blocks,
             next(iter(region_page_size.values())) if region_page_size else 0,
-            sum(tensor.page_size_bytes for tensor in block_tensors),
+            sum(host_slots(pooled)[1]),
             self._dcp_size(),
         )
 
-        self._init_worker(
-            CanonicalKVCaches(tensors=block_tensors, group_data_refs=group_data_refs)
-        )
+        self._init_worker(pooled)
         self._nrta = getattr(self.worker, "xfer_mode", "sync") == "async"
         self._verify_landed = self._nrta and bool(getattr(self.worker, "verify", False))
         if self._nrta and self._async_scheduling is False:
@@ -3505,6 +3612,23 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
                 )
 
 
+class _UniqueIdBlock:
+    """A KV cache block as the offloading scheduler reads it, with a unique block id.
+
+    Only the three fields that scheduler reads: the id, whether the block is the null
+    block, and its hash (a loaded block has none until it is cached).
+    """
+
+    __slots__ = ("block_id", "is_null", "block_hash")
+
+    def __init__(self, block, offset: int):
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import unique_block_id
+
+        self.block_id = unique_block_id(offset, block.block_id)
+        self.is_null = block.is_null
+        self.block_hash = block.block_hash
+
+
 class NeuronOffloadingConnector(OffloadingConnector):
     """``OffloadingConnector`` with the Neuron-aware worker."""
 
@@ -3518,6 +3642,16 @@ class NeuronOffloadingConnector(OffloadingConnector):
         self._failed_stores: set[int] = set()
         self._failed_loads: set[int] = set()
         self._quarantined_blocks: set[int] = set()
+        # Split KV pool: per KV cache group, the offset that makes its block ids unique
+        # across the two pools; None with one pool (the block ids are used as they are).
+        self._pool_offsets: tuple[int, ...] | None = None
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import (
+            group_pool_offsets,
+            is_split_config,
+        )
+
+        if is_split_config(kv_cache_config):
+            self._pool_offsets = group_pool_offsets(kv_cache_config)
         if self.connector_worker is not None:
             self.connector_worker = NeuronOffloadingConnectorWorker(
                 self.connector_worker.spec, vllm_config, kv_cache_config
@@ -3619,6 +3753,67 @@ class NeuronOffloadingConnector(OffloadingConnector):
         if len(scheduler._jobs) < jobs_before:
             self._completions += 1
 
+    # ── split KV pool: unique block ids ─────────────────────────────────────
+
+    def _unique_blocks(self, blocks):
+        """``blocks`` with the block ids of each group made unique across the two pools."""
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+
+        offsets = self._pool_offsets
+        assert offsets is not None
+        return KVCacheBlocks(
+            tuple(
+                [_UniqueIdBlock(block, offsets[group]) for block in group_blocks]
+                if offsets[group]
+                else group_blocks
+                for group, group_blocks in enumerate(blocks.blocks)
+            )
+        )
+
+    def _unique_groups(self, block_id_groups):
+        """A tuple of per-group block id lists with each group's ids made unique."""
+        if block_id_groups is None:
+            return None
+        from vllm_neuron.vllm.patches.split_kv_pool_patch import unique_block_id
+
+        offsets = self._pool_offsets
+        assert offsets is not None
+        return tuple(
+            [unique_block_id(offsets[group], block_id) for block_id in ids]
+            if offsets[group]
+            else ids
+            for group, ids in enumerate(block_id_groups)
+        )
+
+    def _unique_scheduler_output(self, scheduler_output):
+        """A copy of the step's output whose block ids are unique across the two pools.
+
+        The offloading scheduler reads the new block ids of every request from it.
+        """
+        import dataclasses
+
+        if scheduler_output.kv_cache_block_copies:
+            raise NotImplementedError(
+                "Copy-on-write block copies are not covered with the split KV pool"
+            )
+        cached = scheduler_output.scheduled_cached_reqs
+        return dataclasses.replace(
+            scheduler_output,
+            scheduled_new_reqs=[
+                dataclasses.replace(req, block_ids=self._unique_groups(req.block_ids))
+                for req in scheduler_output.scheduled_new_reqs
+            ],
+            scheduled_cached_reqs=dataclasses.replace(
+                cached,
+                new_block_ids=[self._unique_groups(ids) for ids in cached.new_block_ids],
+            ),
+        )
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        if self._pool_offsets is not None and num_external_tokens:
+            blocks = self._unique_blocks(blocks)
+        return super().update_state_after_alloc(request, blocks, num_external_tokens)
+
     def _quarantine(self, block_ids: set[int]) -> None:
         """Never hand out these device blocks again: a DMA may still write them.
 
@@ -3626,14 +3821,28 @@ class NeuronOffloadingConnector(OffloadingConnector):
         ``NeuronCPUOffloadingWorker._nrta_quarantine``), whose request still holds
         them: upstream frees its blocks only once every rank has reported the
         receive, after this call. The extra reference taken here keeps each block
-        out of the free pool for the life of the engine.
+        out of the free pool for the life of the engine. With the split pool the ids
+        are unique ids, and each block is held in its own pool.
         """
         new = block_ids - self._quarantined_blocks
         if not new:
             return
         assert self._kv_cache_manager is not None
-        pool = self._kv_cache_manager.block_pool
-        pool.touch([pool.blocks[block_id] for block_id in sorted(new)])
+        manager = self._kv_cache_manager
+        if self._pool_offsets is None:
+            pool = manager.block_pool
+            pool.touch([pool.blocks[block_id] for block_id in sorted(new)])
+        else:
+            from vllm_neuron.vllm.patches.split_kv_pool_patch import pool_of_unique_id
+
+            pools = [manager.block_pool, manager.coordinator.sliding_pool]
+            by_pool: dict[int, list[int]] = {0: [], 1: []}
+            for unique_id in sorted(new):
+                pool_index, raw_id = pool_of_unique_id(self._kv_cache_config, unique_id)
+                by_pool[pool_index].append(raw_id)
+            for pool_index, raw_ids in by_pool.items():
+                pool = pools[pool_index]
+                pool.touch([pool.blocks[raw_id] for raw_id in raw_ids])
         self._quarantined_blocks |= new
         logger.warning(
             "CPU offloading: %d device blocks of a load whose DMAs may still run are "
@@ -3809,6 +4018,61 @@ class NeuronOffloadingConnector(OffloadingConnector):
             status.num_locally_computed_tokens = saved
         return int(hit or 0)
 
+    @property
+    def host_cache_version(self) -> int:
+        """A number that changes when what the host tier holds may have changed.
+
+        It counts finished transfer jobs, and the stores the host manager prepared
+        (which may evict chunks) or completed. The scheduler keeps a request's
+        prefix lookup until this and its own cache version change. The manager's
+        two store calls are wrapped on first use, on this instance only.
+        """
+        manager = getattr(self.scheduler, "manager", None)
+        if manager is not None and not getattr(
+            manager.prepare_store, "_counts_host_changes", False
+        ):
+            prepare_store = manager.prepare_store
+            complete_store = manager.complete_store
+
+            def counted_prepare_store(*args, **kwargs):
+                out = prepare_store(*args, **kwargs)
+                if out is not None and (out.keys_to_store or out.evicted_keys):
+                    self._host_changes += 1
+                return out
+
+            def counted_complete_store(*args, **kwargs):
+                self._host_changes += 1
+                return complete_store(*args, **kwargs)
+
+            counted_prepare_store._counts_host_changes = True
+            manager.prepare_store = counted_prepare_store
+            manager.complete_store = counted_complete_store
+        return self._completions + self._host_changes
+
+    _host_changes = 0
+
+    def touch_host_hit(self, request, num_computed_tokens: int) -> int:
+        """Mark the host chunks of the hit ``peek_host_hit`` finds as recently used.
+
+        They then leave the host tier's LRU eviction last, so a waiting request that
+        is about to start keeps its host prefix while other requests' chunks are
+        stored. Nothing else changes (no lookup event, no reference). Chunks being
+        loaded are already held by the manager until the load completes. Returns
+        the hit in tokens.
+        """
+        hit = self.peek_host_hit(request, num_computed_tokens)
+        if hit <= 0:
+            return 0
+        scheduler = self.scheduler
+        status = scheduler._req_status[request.request_id]
+        keys = []
+        for state, group in zip(status.group_states, scheduler.config.kv_group_configs):
+            first = num_computed_tokens // group.tokens_per_chunk
+            last = (num_computed_tokens + hit) // group.tokens_per_chunk
+            keys.extend(state.offload_keys[first:last])
+        scheduler.manager.touch(keys, status.req_context)
+        return hit
+
     def get_num_new_matched_tokens(
         self, request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -3847,7 +4111,11 @@ class NeuronOffloadingConnector(OffloadingConnector):
         those past their prompt (decoding or verifying drafts). Read before the
         scheduler advances ``num_computed_tokens``. Only the log uses them.
         """
-        meta = super().build_connector_meta(scheduler_output)
+        meta = super().build_connector_meta(
+            scheduler_output
+            if self._pool_offsets is None
+            else self._unique_scheduler_output(scheduler_output)
+        )
         scheduler = self.connector_scheduler
         statuses = getattr(scheduler, "_req_status", {})
         decode_rows = 0

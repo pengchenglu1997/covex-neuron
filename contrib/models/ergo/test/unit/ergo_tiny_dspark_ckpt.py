@@ -39,7 +39,7 @@ DSPARK_TINY = {
     "intermediate_size": 512,
     "num_hidden_layers": 2,
     "num_attention_heads": 4,
-    "num_key_value_heads": 2,
+    "num_key_value_heads": 2,  # as many as ranks at TP 2; 1 replicates the head (the served 64 ranks have 8)
     "head_dim": 128,
     "rms_norm_eps": 1e-6,
     "rope_theta": 10000.0,
@@ -57,8 +57,10 @@ DSPARK_TINY = {
 }
 
 
-def tiny_dspark_config(markov_rank: int | None = None) -> dict:
+def tiny_dspark_config(markov_rank: int | None = None, num_key_value_heads: int | None = None) -> dict:
     cfg = json.loads(json.dumps(DSPARK_TINY))
+    if num_key_value_heads is not None:
+        cfg["num_key_value_heads"] = num_key_value_heads
     if markov_rank is not None:
         cfg["markov_rank"] = markov_rank
         cfg["dflash_config"]["markov_rank"] = markov_rank
@@ -71,6 +73,7 @@ def make_tiny_dspark_checkpoint(
     seed: int = 4321,
     bigram: dict[int, int] | None = None,
     bigram_strength: float = 40.0,
+    num_key_value_heads: int | None = None,
 ) -> str:
     """Write ``config.json`` and ``model.safetensors`` into ``directory``.
 
@@ -79,8 +82,9 @@ def make_tiny_dspark_checkpoint(
         seed: Seed of the random weights.
         bigram: Optional ``{prev token: next token}`` map for the Markov head (see the module docstring).
         bigram_strength: Logit bias given to ``bigram[prev]``.
+        num_key_value_heads: KV heads of the drafter, when not those of ``DSPARK_TINY``.
     """
-    cfg = tiny_dspark_config(markov_rank=TINY["vocab_size"] if bigram else None)
+    cfg = tiny_dspark_config(markov_rank=TINY["vocab_size"] if bigram else None, num_key_value_heads=num_key_value_heads)
     g = torch.Generator().manual_seed(seed)
 
     def w(*shape, scale=None):

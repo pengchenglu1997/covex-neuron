@@ -65,6 +65,8 @@ class Cluster:
         readback_lag: int = 0,
         extra: dict | None = None,
         max_num_batched_tokens: int = 4096,
+        kv_cache_config=None,
+        device_factory=make_device_caches,
     ):
         from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
         from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -91,6 +93,7 @@ class Cluster:
             world_size=self.world_size,
             extra=base,
             max_num_batched_tokens=max_num_batched_tokens,
+            kv_cache_config=kv_cache_config,
         )
         config = self.rig.vllm_config
         config.parallel_config.distributed_executor_backend = "mp"
@@ -106,7 +109,7 @@ class Cluster:
             connector = module.NeuronOffloadingConnector(
                 config, KVConnectorRole.WORKER, self.rig.kv_cache_config
             )
-            device = make_device_caches(geometry, self.rig.kv_cache_config)
+            device = device_factory(geometry, self.rig.kv_cache_config)
             connector.register_kv_caches(device.caches)
             connector.set_async_output_drain(lambda: None)
             self.ranks.append(ClusterRank(index, connector, device, gate))
@@ -114,7 +117,7 @@ class Cluster:
         self._storage_rank = {
             buffer.untyped_storage().data_ptr(): rank.index
             for rank in self.ranks
-            for buffer in rank.device.buffers
+            for buffer in rank.device.all_buffers()
         }
         self.aggregator = KVOutputAggregator(self.world_size)
         self.steps = 0
@@ -166,7 +169,7 @@ class Cluster:
                 for layer in range(g.layers):
                     for kv in range(2):
                         want = self.expected_block(rank.index, group, logical, tokens, layer, kv)
-                        have = rank.device.buffers[layer][kv][block]
+                        have = rank.device.group_slab(group, layer, kv)[block]
                         if not torch.equal(have, want):
                             raise OracleError(
                                 f"request {req_id} reads context block {block} (group {group}, logical "
@@ -186,7 +189,7 @@ class Cluster:
                 _, per_token = self._per_token(group)
                 for layer in range(g.layers):
                     for kv in range(2):
-                        rank.device.buffers[layer][kv][ids[logical]][
+                        rank.device.group_slab(group, layer, kv)[ids[logical]][
                             slot * per_token : (slot + 1) * per_token
                         ] = self._token_bytes(tokens[position], position, layer, kv, group)
 

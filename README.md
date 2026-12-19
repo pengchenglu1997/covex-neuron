@@ -2,7 +2,7 @@
   <br>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/covex-logo-dark.svg">
-    <img alt="covex" src="docs/assets/covex-logo-light.svg" height="58">
+    <img alt="covexcode" src="docs/assets/covex-logo-light.svg" height="58">
   </picture>
   <p>Open-source LLM inference engine for AWS Trainium, built on <a href="https://docs.vllm.ai/">vLLM</a>.</p>
   <p>
@@ -30,6 +30,11 @@ Preliminary: `Decode buckets 2, 4` was measured against the Dec 5–6 baseline o
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ergo-agentx-curve-dark.svg">
   <img alt="Amazon Ergo AgentX P90 tokens per second per user from C1 to C32" src="docs/assets/ergo-agentx-curve-light.svg" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ergo-agentx-frontier-dark.svg">
+  <img alt="Amazon Ergo AgentX throughput frontier, tokens per rental dollar, and P90 time to first token across C1 to C32" src="docs/assets/ergo-agentx-frontier-light.svg" width="100%">
 </picture>
 
 ## Architecture

@@ -1,0 +1,103 @@
+{
+ "date": "2026-12-12",
+ "model": "Amazon-FMR/Ergo",
+ "checkpoint_revision": "746d7568105afa62f08e88f7632cef007897e1be",
+ "instance_type": "trn2.48xlarge",
+ "chips_used": 16,
+ "parallelism": {
+  "tensor_parallel_size": 64,
+  "decode_context_parallel_size": 8
+ },
+ "engine_repository": "https://github.com/pengchenglu1997/covex-neuron",
+ "commit_sha": "c36e27f",
+ "commit_note": "run from 414b4ef, the same source tree before a history rewrite",
+ "vllm": "0.32.0",
+ "neuron_sdk": "2.34",
+ "change": {
+  "prefill_chunks_per_decode_step": {
+   "before": 0,
+   "after": 1
+  },
+  "decode_target_ms": {
+   "before": 0,
+   "after": 200
+  }
+ },
+ "server_command": "vllm serve /nvme/ergo --tokenizer /nvme/ergo-tok --served-model-name ergo --tensor-parallel-size 64 --decode-context-parallel-size 8 --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 32 --enable-chunked-prefill --enable-prefix-caching --gpu-memory-utilization 0.82 --additional-config '{\"neuron_config\": {\"on_device_sampling_config\": {}, \"num_batched_tokens_buckets\": [2048], \"kv_segment_size_buckets\": [2048], \"num_seqs_buckets\": [1, 2, 4, 8, 16, 32], \"decode_context_length_buckets\": [65536, 262144], \"kv_cache_overcommit\": true}}'",
+ "workload": "AgentX (semianalysis_cc_traces_weka_062126, agentx-harness 1.0.12, 512K max context, --warmup-requests-per-lane 1)",
+ "scorer": "benchmarks/agentx/score.py (--chips 16)",
+ "sanitized_records": {
+  "c24-off": "2026-12-12-ergo-decode-interleave/c24-off/profile_export.jsonl",
+  "c24-target200": "2026-12-12-ergo-decode-interleave/c24-target200/profile_export.jsonl"
+ },
+ "status": "internal, unofficial; one point of six, not a headline curve",
+ "points": {
+  "c24": {
+   "concurrency": 24,
+   "baseline": {
+    "duration_s": 3608.5,
+    "profiling_requests_ok": 107,
+    "profiling_requests_error": 0,
+    "warmup_requests_ok": 15,
+    "warmup_requests_error": 36,
+    "peak_concurrent_requests": 29,
+    "requests_per_min": 1.779,
+    "mean_input_tokens": 107995,
+    "mean_output_tokens": 534,
+    "p90_interactivity_tok_s_per_user": 0.849,
+    "mean_interactivity_tok_s_per_user": 1.25,
+    "itl_p50_ms": 604.33,
+    "itl_p90_ms": 1177.918,
+    "ttft_p50_s": 386.12,
+    "ttft_p90_s": 507.81,
+    "e2e_p50_s": 544.37,
+    "e2e_p90_s": 1340.25,
+    "output_tok_s_per_chip": 0.989,
+    "total_tok_s_per_chip": 201.1
+   },
+   "candidate": {
+    "duration_s": 3621.0,
+    "profiling_requests_ok": 98,
+    "profiling_requests_error": 0,
+    "warmup_requests_ok": 20,
+    "warmup_requests_error": 31,
+    "peak_concurrent_requests": 30,
+    "requests_per_min": 1.624,
+    "mean_input_tokens": 125160,
+    "mean_output_tokens": 734,
+    "p90_interactivity_tok_s_per_user": 5.375,
+    "mean_interactivity_tok_s_per_user": 6.05,
+    "itl_p50_ms": 180.48,
+    "itl_p90_ms": 186.063,
+    "ttft_p50_s": 984.17,
+    "ttft_p90_s": 1317.43,
+    "e2e_p50_s": 1049.82,
+    "e2e_p90_s": 1491.58,
+    "output_tok_s_per_chip": 1.242,
+    "total_tok_s_per_chip": 213.0
+   },
+   "change_pct": {
+    "requests_per_min": -8.7,
+    "mean_input_tokens": 15.9,
+    "mean_output_tokens": 37.5,
+    "p90_interactivity_tok_s_per_user": 533.1,
+    "mean_interactivity_tok_s_per_user": 384.0,
+    "itl_p50_ms": -70.1,
+    "itl_p90_ms": -84.2,
+    "ttft_p50_s": 154.9,
+    "ttft_p90_s": 159.4,
+    "e2e_p50_s": 92.9,
+    "e2e_p90_s": 11.3,
+    "output_tok_s_per_chip": 25.6,
+    "total_tok_s_per_chip": 5.9
+   }
+  }
+ },
+ "accuracy": {
+  "gsm8k_nothink_options_off": {
+   "correct": 1240,
+   "of": 1319
+  },
+  "options_on": "not run"
+ }
+}

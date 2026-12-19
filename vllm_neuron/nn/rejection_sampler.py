@@ -222,7 +222,9 @@ def rejection_sampler(
     )
 
     # Add bonus token if all drafts accepted
-    all_accepted = (matches & valid).all(dim=1)
+    # Positions past a request's own draft count are not drafts (a request can hold fewer than max_spec_len drafts on
+    # a row-budget step, VLLM_NEURON_DSPARK_ROWS): they must not count as rejections.
+    all_accepted = (matches | ~valid).all(dim=1)
     result = torch.cat(
         [
             output,

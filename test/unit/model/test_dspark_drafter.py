@@ -314,13 +314,14 @@ def test_drafter_matches_reference_across_steps(tmp_path, window, k):
                 r.verify(drafts[b].tolist(), a)
 
 
-@pytest.mark.parametrize("ods", [False, True])
-def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
+@pytest.mark.parametrize("ods,grouped", [(False, 0), (True, 0), (False, 1), (True, 1)])
+def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods, grouped):
     """Four ranks over gloo: one query head and one replicated KV head per rank (as
     Ergo-dspark's 64 / 8 heads at TP 64), vocabulary-sharded LM head and Markov
     head, with and without on-device (distributed) greedy sampling. Each rank
     checks every draft of a prefill and three verify steps against the reference;
-    see ``dspark_tp_worker.py``."""
+    see ``dspark_tp_worker.py``. ``grouped``: the ring slots are split over the two
+    replicas of each KV head (``VLLM_NEURON_DSPARK_GROUP_RING=1``)."""
     import os
     import subprocess
     import sys
@@ -339,7 +340,7 @@ def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
     )
     procs = [
         subprocess.Popen(
-            [sys.executable, worker, str(r), str(world), str(tmp_path), str(int(ods))],
+            [sys.executable, worker, str(r), str(world), str(tmp_path), str(int(ods)), str(grouped)],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -354,6 +355,84 @@ def test_drafter_matches_reference_on_four_tp_ranks(tmp_path, ods):
     for r, (status, _) in enumerate(outs):
         assert status == "ok", f"rank {r}: {status}"
     assert len({drafts for _, drafts in outs}) == 1  # every rank drafts the same
+
+
+class _Rank(_OneRank):
+    def __init__(self, rank, world):
+        self.rank_in_group, self.world_size = rank, world
+        self.rank_in_group_tensor = torch.tensor([rank], dtype=torch.int32)
+
+
+def _grouped_model(monkeypatch, rank, world, slots, stamped=True):
+    group = _Rank(rank, world)
+    if not stamped:
+        group.rank_in_group_tensor = None
+    monkeypatch.setenv("VLLM_NEURON_DSPARK_GROUP_RING", "1")
+    for mod in (qwen3_model, dflash_model, dspark_model):
+        monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    with torch.device("meta"):
+        return DSparkQwen3ForCausalLM.from_configs(_hf_config(8, slots), start_layer_idx=0).model
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+@pytest.mark.parametrize("batch", [[0, 1, 2, 3, 4], [4, 2, 0, 5, 5], [1], [5, 5], [3, 5, 0]])
+def test_every_request_is_computed_by_exactly_one_replica(monkeypatch, batch, stamped):
+    """World 4, 2 KV heads: ranks 0 and 1 share a KV head. Slot 5 is the scratch slot (padding rows)."""
+    owners = [0] * len(batch)
+    for rank in (0, 1):
+        b = _grouped_model(monkeypatch, rank, 4, slots=5, stamped=stamped)
+        assert (b.ring_groups, b.num_local_slots) == (2, 3)
+        got = b._local_rows(torch.tensor(batch, dtype=torch.int32))
+        n = max(2, min(len(batch), 3))  # one request still gets two rows, the second unused
+        assert got["rows"].shape == got["slots"].shape == (n,)  # fixed size: one graph for every batch
+        for row, slot in enumerate(batch):
+            j = int(got["back"][row])
+            if slot < 5 and slot % 2 == rank:
+                owners[row] += 1
+                assert int(got["rows"][j]) == row and int(got["slots"][j]) == slot // 2
+            else:
+                assert j == n  # the zero row
+        used = {int(j) for j in got["back"] if j < n}
+        assert all(int(got["slots"][j]) == 3 for j in range(n) if j not in used)  # unused rows write to scratch
+    assert owners == [int(s < 5) for s in batch]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_one_slot_per_replica_still_has_two_rows(monkeypatch, rank):
+    """Two slots over two replicas: each rank holds one. The compiler needs at least two local rows."""
+    b = _grouped_model(monkeypatch, rank, 4, slots=2)
+    assert (b.ring_groups, b.num_local_slots) == (2, 1)
+    got = b._local_rows(torch.tensor([1, 0, 2, 2], dtype=torch.int32))
+    assert got["rows"].tolist() == [1 - rank, 0]
+    assert got["slots"].tolist() == [0, 1]  # the unused row points at the scratch row
+    assert got["back"].tolist() == [2 if rank == 0 else 0, 0 if rank == 0 else 2, 2, 2]
+
+
+def test_group_ring_needs_replicated_kv_heads(monkeypatch, caplog):
+    """Two ranks for two KV heads: nothing is replicated, the switch changes nothing."""
+    b = _grouped_model(monkeypatch, 0, 2, slots=5)
+    assert (b.ring_groups, b.num_local_slots) == (1, 5)
+    assert b.layers[0].self_attn.num_attention_heads_per_rank == 2
+
+
+def test_group_ring_memory_at_the_shipped_sizes(monkeypatch):
+    """64 ranks, 8 KV heads, 32 slots, window 32,768: 5 ring rows per core instead of 33."""
+    group = _Rank(9, 64)
+    for mod in (qwen3_model, dflash_model, dspark_model):
+        monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    cfg = dict(_hf_config(32768, 32), num_attention_heads=64, num_key_value_heads=8, head_dim=128, hidden_size=8192,
+               intermediate_size=16384, num_hidden_layers=5, block_size=8, torch_dtype=torch.bfloat16)
+    size = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("VLLM_NEURON_DSPARK_GROUP_RING", on)
+        with torch.device("meta"):
+            b = DSparkQwen3ForCausalLM.from_configs(dict(cfg), start_layer_idx=0).model
+        b.allocate_ring(torch.device("meta"))
+        attn = b.layers[0].self_attn
+        size[on] = (b.ring_bytes(), 5 * (attn.qkv_proj_weight.nbytes + attn.o_proj_weight.nbytes), b.ring_pos.shape[0])
+    assert size["0"][2] == 33 and size["1"][2] == 5
+    assert size["0"][0] == 2_773_242_912 and size["1"][0] == 2_773_242_912 * 5 // 33
+    assert size["1"][1] - size["0"][1] == 5 * 2 * 8192 * 7 * 128 * 2  # 7 more query heads, in and out, BF16
 
 
 def test_reused_slot_does_not_read_the_previous_request(tmp_path):
@@ -503,7 +582,7 @@ def _proposer(m, slots, monkeypatch):
 
 
 def _spec_vs_plain(
-    tmp_path, monkeypatch, force_accept=None, corrupt=False, bypass_verifier=False
+    tmp_path, monkeypatch, force_accept=None, corrupt=False, bypass_verifier=False, k=K
 ):
     """Run speculative decoding of three requests (one ring slot each, so the batch is
     at max_num_seqs) against the plain greedy sequences.
@@ -523,6 +602,7 @@ def _spec_vs_plain(
     ck, target = _checkpoint(11), _target(11)
     m = _drafter(tmp_path, ck, target, window=window, slots=3)
     p = _proposer(m, 3, monkeypatch)
+    m.num_speculative_tokens = p.num_speculative_tokens = k
     g = torch.Generator().manual_seed(12)
     aux_tok, aux_pos = (
         torch.randn(V, NAUX * H, generator=g),
@@ -555,9 +635,9 @@ def _spec_vs_plain(
             out.append(target_next(cur))
             cur.append(out[-1])
         wrong = (target_next(cur) + 1) % V  # never the target's token at that position
-        return out + [wrong] * (K - accept)
+        return out + [wrong] * (k - accept)
 
-    accept_lens, stats = [], SpecStepStats(K)
+    accept_lens, stats = [], SpecStepStats(k)
     rids = list(prompts)
     n = len(rids)
     seqs = {r: list(prompts[r]) for r in rids}
@@ -585,7 +665,7 @@ def _spec_vs_plain(
             ),
             cur_num_draft_tokens=None
             if step == 0
-            else torch.full((n,), K, dtype=torch.int32),
+            else torch.full((n,), k, dtype=torch.int32),
             req_ids=order,
         )
         if force_accept is not None or corrupt:
@@ -601,16 +681,16 @@ def _spec_vs_plain(
             d = drafts[b].tolist()
             base = len(seqs[r]) - 1
             rows[r] = [(base + j, t) for j, t in enumerate([seqs[r][-1]] + d)]
-            outs += [target_next(seqs[r] + d[:j]) for j in range(K + 1)]
+            outs += [target_next(seqs[r] + d[:j]) for j in range(k + 1)]
         meta = types.SimpleNamespace(
             draft_token_ids=drafts.reshape(-1).to(torch.int32),
-            cu_num_draft_tokens=torch.arange(1, n + 1) * K,
-            max_spec_len=K,
+            cu_num_draft_tokens=torch.arange(1, n + 1) * k,
+            max_spec_len=k,
         )
         if bypass_verifier:  # every draft taken as right, then the last target output
             accepted = torch.tensor(
                 [
-                    drafts[b].tolist() + [outs[b * (K + 1) + K]]
+                    drafts[b].tolist() + [outs[b * (k + 1) + k]]
                     for b in range(n)
                 ],
                 dtype=torch.int32,
@@ -633,7 +713,7 @@ def _spec_vs_plain(
             seqs[r] += emitted
             accept_lens.append(len(emitted) - 1)
             step_emitted.append(emitted)
-        stats.record_step([K] * n, step_emitted)
+        stats.record_step([k] * n, step_emitted)
         step += 1
     p.release_requests(rids)
     assert sorted(p._free_slots) == [0, 1, 2]
@@ -847,6 +927,24 @@ def test_preempted_requests_give_their_slot_back(tmp_path, monkeypatch):
     assert p.ring_slots(["z", "x"], 2, cpu).tolist() == [0, 1]
 
 
+def test_requests_that_end_in_one_step_give_slots_back_in_slot_order(tmp_path, monkeypatch):
+    """Every worker process keeps its own slot table. A set of strings iterates in another order in each process, so a
+    release in set order makes the tables differ, and the split ring then reads one request from two requests' slots.
+    Sixteen requests end together: set order equals slot order by chance once in 16! runs."""
+    m = _drafter(tmp_path, _checkpoint(16), _target(16), window=8, slots=16)
+    p = _proposer(m, 16, monkeypatch)
+    cpu = torch.device("cpu")
+    first = [f"chatcmpl-{i}" for i in range(16)]
+    assert p.ring_slots(first, 16, cpu).tolist() == list(range(16))
+    p.release_for_step(
+        types.SimpleNamespace(
+            finished_req_ids=set(first[:9]), preempted_req_ids=set(first[9:])
+        )
+    )
+    later = [f"cmpl-{i}" for i in range(16)]
+    assert p.ring_slots(later, 16, cpu).tolist() == list(range(16))
+
+
 def test_draft_metric_names_dspark_and_its_k(tmp_path, monkeypatch):
     m = _drafter(tmp_path, _checkpoint(15), _target(15), window=8, slots=1)
     p = _proposer(m, 1, monkeypatch)
@@ -1044,3 +1142,217 @@ def test_proposer_logs_the_window_record_and_warns_below_the_shipped_window():
     src = inspect.getsource(mod.DSparkProposer.compile_and_load_draft_model)
     assert 'logger.info("DSPARK_WINDOW_RECORD %s"' in src
     assert 'record["meets_shipped_window"]' in src and "logger.warning" in src
+
+
+# -- draft embedding and LM head alias before the load (VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD) ----------------
+
+
+def _load_on_meta(tmp_path, alias_first):
+    """The runner's order: build on meta, load the checkpoint, assign it. ``alias_first`` moves the alias
+    in front of the load; the later alias (the runner always calls it) follows in both cases."""
+    ckpt, target = _checkpoint(5), _target(5)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    save_file(ckpt, str(tmp_path / "model.safetensors"))
+    with torch.device("meta"):
+        m = DSparkQwen3ForCausalLM.from_configs(_hf_config(8, 4), start_layer_idx=0)
+    if alias_first:
+        m.alias_target_head(target)
+    result = SafetensorsCheckpoint(str(tmp_path)).load_sharded(
+        0, 1, m, m.checkpoint_mappings(), torch.device("cpu"), strict=False
+    )
+    m.assign_checkpoint(result, torch.device("cpu"))
+    m.alias_target_head(target)
+    return m, target
+
+
+@pytest.mark.parametrize("alias_first, placeholders", [(False, 2), (True, 0)])
+def test_alias_before_load_allocates_no_vocabulary_placeholder(
+    tmp_path, monkeypatch, alias_first, placeholders
+):
+    """Stock order: the load allocates a table for the embedding and one for the LM head, which the alias
+    then drops (they exist while the KV cache is sized). Alias first: neither is allocated."""
+    made = []
+    real = torch.empty_like
+
+    def spy(t, *a, **kw):
+        if tuple(t.shape) == (V, H):
+            made.append(tuple(t.shape))
+        return real(t, *a, **kw)
+
+    monkeypatch.setattr(torch, "empty_like", spy)
+    m, target = _load_on_meta(tmp_path, alias_first)
+    assert len(made) == placeholders
+    # Either way the drafter ends on the target's own tensors.
+    assert m.model.embed_tokens.weight is target.model.embed_tokens.weight
+    assert m.lm_head.weight is target.lm_head.weight
+
+
+def test_proposer_aliases_before_the_load_only_with_the_switch(monkeypatch):
+    from vllm_neuron.vllm.spec_decode import dflash as dflash_mod
+
+    calls = []
+
+    class _Stop(Exception):
+        pass
+
+    class FakeModel(torch.nn.Module):
+        def alias_target_head(self, target):
+            calls.append(("alias", target))
+
+        def load_weights(self, *a, **kw):
+            calls.append(("load",))
+            raise _Stop
+
+    class FakeCls:
+        @staticmethod
+        def from_configs(**kw):
+            return FakeModel()
+
+    monkeypatch.setattr(dflash_mod, "get_models", lambda: [("Fake", FakeCls)])
+    proposer = object.__new__(dflash_mod.DFlashProposer)
+    proposer.draft_model_config = types.SimpleNamespace(
+        architecture="Fake", hf_config=types.SimpleNamespace(hidden_size=8)
+    )
+    proposer.on_device_sampling = False
+    proposer.num_speculative_tokens = 3
+    proposer.speculative_config = types.SimpleNamespace(model="draft")
+    proposer.device = torch.device("cpu")
+    proposer.vllm_config = types.SimpleNamespace(
+        load_config=types.SimpleNamespace(download_dir=None)
+    )
+    target = object()
+
+    def run(**kw):
+        calls.clear()
+        with pytest.raises(_Stop):
+            proposer.compile_and_load_draft_model(0, 8, None, **kw)
+        return [c[0] for c in calls]
+
+    monkeypatch.delenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", raising=False)
+    assert run(target_model=target) == ["load"]
+    monkeypatch.setenv("VLLM_NEURON_DRAFT_ALIAS_BEFORE_LOAD", "1")
+    assert run(target_model=target) == ["alias", "load"]
+    assert calls[0][1] is target
+    assert run() == ["load"]  # no target handed over: nothing to alias
+@pytest.mark.parametrize("k", [1, 2, 3])
+@pytest.mark.parametrize("accept", [0, 1, 3])
+def test_a_server_with_fewer_drafts_than_the_block_still_emits_plain_greedy(
+    tmp_path, monkeypatch, k, accept
+):
+    """The K table gives a busier server a smaller K than the drafter's block (here 4). Oracle drafts that are
+    right for ``accept`` positions and wrong after (capped at ``k``): every step accepts exactly that many, and the
+    sequence is the plain greedy one."""
+    accept = min(accept, k)
+    seqs, greedy, accept_lens, _ = _spec_vs_plain(
+        tmp_path, monkeypatch, force_accept=accept, k=k
+    )
+    _assert_matches_plain(seqs, greedy)
+    assert set(accept_lens) == {accept}
+
+
+def test_the_equality_check_sees_a_broken_verifier_at_a_smaller_k(tmp_path, monkeypatch):
+    """The planted fault at k = 2: drafts taken without comparing them with the target must fail the check."""
+    seqs, greedy, accept_lens, _ = _spec_vs_plain(
+        tmp_path, monkeypatch, corrupt=True, bypass_verifier=True, k=2
+    )
+    assert set(accept_lens) == {2}
+    with pytest.raises(AssertionError, match="differs from plain greedy"):
+        _assert_matches_plain(seqs, greedy)
+
+
+# -- a packed prefill chunk (VLLM_NEURON_PREFILL_PACK) --------------------------------------------------------------
+
+
+def _packed_prefill(m, reqs, slots, pad_rows=3):
+    """One prefill chunk of several requests, laid out as the runner does: the rows of the requests one after
+    another, the padding rows last, the sampled rows padded to ``slots`` by repeating the last real row, and the
+    ring slot of an empty request slot the scratch slot. Returns (drafts [slots, K], base logits)."""
+    n = len(reqs)
+    pos, aux, last = [], [], []
+    for r in reqs:
+        for p, a in r.rows:
+            pos.append(p)
+            aux.append(a)
+        last.append(len(pos) - 1)
+    g = torch.Generator().manual_seed(98)
+    for _ in range(pad_rows):  # bucket padding: garbage that must not reach any ring
+        pos.append(3)
+        aux.append(100 * torch.randn(NAUX * H, generator=g))
+    last += [last[-1]] * (slots - n)
+    raw = torch.tensor([r.raw for r in reqs] + [reqs[-1].raw] * (slots - n), dtype=torch.int32)
+    ring_slots = [r.slot for r in reqs] + [m.model.scratch_slot] * (slots - n)
+    out, drafts, base = m(
+        target_positions=torch.tensor(pos),
+        target_hidden_states=torch.stack(aux),
+        last_token_indices=torch.tensor(last),
+        attn_metadata={},
+        raw_sampled_token_ids=raw,
+        prev_sampled_token_ids=None,
+        prev_num_draft_tokens=None,
+        req_indices_per_token=None,
+        cur_num_draft_tokens=None,
+        ring_slots=torch.tensor(ring_slots, dtype=torch.int32),
+    )
+    for r in reqs:
+        for p, a in r.rows:
+            r.history[p] = a
+    return drafts, base
+
+
+def _same_requests():
+    """Three requests that a chunk may carry: a prompt longer than the ring (it wraps), a short one, and one whose
+    first 4 tokens came from the prefix cache (the target computed no states for them)."""
+    return [
+        _Req(slot=2, prompt_len=20, seed=11),
+        _Req(slot=0, prompt_len=5, seed=12),
+        _Req(slot=1, prompt_len=9, seed=13, cached=4),
+    ]
+
+
+@pytest.mark.parametrize("slots", [3, 5])
+def test_a_packed_prefill_chunk_fills_the_ring_of_every_request(tmp_path, slots):
+    """The ring after one packed chunk equals the ring after the same requests prefilled one at a time, the drafts
+    equal the reference built from what the target computed, and the next verify step still matches the reference.
+    ``slots`` 5 leaves two request slots empty (their ring slot is scratch)."""
+    ck, target = _checkpoint(31), _target(31)
+    window = 8  # ring of 12 rows: the 20-token prompt wraps it
+    packed = _drafter(tmp_path / "packed", ck, target, window=window, slots=3)
+    single = _drafter(tmp_path / "single", ck, target, window=window, slots=3)
+    reqs, twin = _same_requests(), _same_requests()
+    drafts, base = _packed_prefill(packed, reqs, slots)
+    for r in twin:
+        _step(single, [r])
+    for b, r in enumerate(reqs):
+        ref_base, ref_drafts = reference(ck, target, r.history, r.anchor, r.anchor_pos, window)
+        torch.testing.assert_close(base[b], ref_base, atol=2e-4, rtol=2e-4)
+        assert drafts[b].tolist() == ref_drafts, f"request {b}"
+    for slot in range(3):  # every real slot, K and V of every layer, and the stored positions
+        assert torch.equal(packed.model.ring_pos[slot], single.model.ring_pos[slot]), f"positions of slot {slot}"
+        for layer in range(L):
+            for name in ("k_ring", "v_ring"):
+                a, b = getattr(packed.model, name)[layer][slot], getattr(single.model, name)[layer][slot]
+                torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5, msg=f"{name} layer {layer} slot {slot}")
+    # the prefix-cache hit left its first 4 positions empty, the others are filled
+    cached_slot = reqs[2].slot
+    held = {int(p) for p in packed.model.ring_pos[cached_slot] if p != RING_EMPTY}
+    # (the drafter's own block rows sit after the context, so the ring holds those positions too)
+    assert not held & set(range(4)) and set(range(4, 9)) <= held
+    # a verify step of the three requests, drafts accepted in part, still matches the reference
+    for r, accept in zip(reqs, (2, 0, 3)):
+        r.verify(drafts[reqs.index(r)].tolist(), accept)
+    out, drafts2, base2 = _step(packed, reqs, verify=True)
+    for b, r in enumerate(reqs):
+        ref_base, ref_drafts = reference(ck, target, r.history, r.anchor, r.anchor_pos, window)
+        torch.testing.assert_close(base2[b], ref_base, atol=2e-4, rtol=2e-4)
+        assert drafts2[b].tolist() == ref_drafts, f"verify, request {b}"
+
+
+def test_padding_rows_and_empty_slots_of_a_packed_chunk_write_no_real_slot(tmp_path):
+    ck, target = _checkpoint(32), _target(32)
+    m = _drafter(tmp_path, ck, target, window=8, slots=3)
+    before = m.model.ring_pos.clone()
+    reqs = [_Req(slot=0, prompt_len=6, seed=21), _Req(slot=1, prompt_len=7, seed=22)]
+    _packed_prefill(m, reqs, slots=4, pad_rows=5)
+    assert torch.equal(m.model.ring_pos[2], before[2]), "the unused real slot was written"
+    assert set(range(6)) <= {int(p) for p in m.model.ring_pos[0] if p != RING_EMPTY}
+    assert set(range(7)) <= {int(p) for p in m.model.ring_pos[1] if p != RING_EMPTY}

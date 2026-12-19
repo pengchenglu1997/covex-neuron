@@ -32,12 +32,10 @@ and the runner binds the FP8 buffers directly.
   turned into an impossible count (the global pool size plus one: the same sentinel
   vLLM's Mamba manager returns), so ``allocate_slots`` returns None and the scheduler
   preempts, exactly as for a global shortfall.
-* ``evict_blocks`` and ``take_events`` of ``KVCacheManager`` act on the global pool only.
-  Both exist for KV connectors (a failed load evicts the blocks it asked for; events go
-  to external indexes). The split refuses every connector, so ``evict_blocks`` has no
-  caller, and the block ids of two pools would be ambiguous in an event. The sliding pool
-  therefore emits no events. Prefix caching works in both pools; ``reset_prefix_cache``
-  resets both.
+* ``take_events`` of ``KVCacheManager`` reports the global pool only: the block ids of two
+  pools are ambiguous in an event, so the sliding pool emits none. ``evict_blocks`` takes
+  unique ids (see "With the CPU KV offloading connector"). Prefix caching works in both
+  pools; ``reset_prefix_cache`` resets both.
 * The scheduler capacity numbers (maximum concurrency, ``_free_kv_blocks``) are
   pool-aware.
 
@@ -55,10 +53,29 @@ The default 4,600 adds a margin of 469 ids. For one more prefill that runs at th
 time, add 867 ids. The start-up log prints the rule and warns when S is below it.
 ``VLLM_NEURON_KV_SPLIT_CONCURRENT_PREFILLS`` tells the check how many prefills to count.
 
+With the CPU KV offloading connector
+------------------------------------
+Both pools number their ids from 0, and a connector addresses ids. The connector uses
+*unique ids* instead: a global id is itself (0 <= id < G), a sliding id is ``id + G``
+(G <= id < G + S), and the null block is 0 in both. The scheduler side of the connector
+turns the ids it reads (blocks of an allocation, blocks of a step) into unique ids before
+the offloading scheduler sees them, so every table of that scheduler (blocks under copy,
+blocks allocated in a step, store sources, load targets) holds ids that cannot meet. The
+worker turns them back per group (``group_pool_offsets``) when it copies; the quarantine
+of a failed load and ``evict_blocks`` find the pool of an id (``pool_of_unique_id``). A
+host chunk is one block of one group; the regions of the two pools share their host pages,
+so a chunk of either pool takes the same bytes.
+
+Covered with a connector (``split_pool_connector_problem``): the CPU offloading connector,
+sync copy mode (``batched_copy`` on or off), decode context parallelism, one KV block per
+chunk.
+
 Refused
 -------
-Any KV connector (CPU offloading, NIXL), Model Runner V2, speculative decoding, and any
-model without exactly one dtype per pool (FP8 global, BF16 sliding).
+Any other KV connector (NIXL, a multi-connector), the async copy mode, DCP 1, Model Runner
+V2, speculative decoding (DSpark runs with it when ``VLLM_NEURON_DSPARK_STACK=1``; see
+``vllm_neuron/utils/dspark_stack.py``), and any model without exactly one dtype per pool (FP8 global,
+BF16 sliding).
 """
 
 from __future__ import annotations
@@ -181,6 +198,100 @@ def tensor_num_blocks(config, tensor_index: int) -> int:
     return config.num_blocks
 
 
+SPLIT_POOL_CONNECTOR = "NeuronOffloadingConnector"
+
+
+def split_pool_connector_problem(vllm_config: "VllmConfig") -> str | None:
+    """Why the KV connector of this configuration cannot run with the split pool.
+
+    The covered one is the CPU offloading connector (``NeuronOffloadingConnector``, which
+    ``OffloadingConnector`` and ``--kv-offloading-size`` become) with decode context
+    parallelism on, the sync copy mode (``batched_copy`` is free) and one KV block per chunk.
+
+    Returns:
+        None with no connector or a covered one; else the clause that says what is not
+        supported, to follow the flag name in an error message.
+    """
+    kv_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_config is None:
+        return None
+    if kv_config.kv_connector != SPLIT_POOL_CONNECTOR:
+        return (
+            f"supports the CPU offloading connector ({SPLIT_POOL_CONNECTOR}) only, got "
+            f"kv_connector={kv_config.kv_connector!r}: NIXL and multi-connectors address "
+            "one block id space. Unset --kv-transfer-config, or unset the flag."
+        )
+    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    if dcp <= 1:
+        return (
+            "with CPU KV offloading needs decode context parallelism "
+            f"(--decode-context-parallel-size above 1, got {dcp}): only that was tested."
+        )
+    from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
+        _requested_xfer_mode,
+    )
+
+    extra = kv_config.kv_connector_extra_config or {}
+    if _requested_xfer_mode(extra) == "async":
+        return (
+            'with CPU KV offloading supports the sync copy mode only: set "xfer_mode" '
+            'to "sync" in kv_connector_extra_config.'
+        )
+    if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
+        return (
+            "with CPU KV offloading stores one KV block per chunk: remove "
+            "blocks_per_chunk and block_size from kv_connector_extra_config."
+        )
+    if extra.get("canonical_layout"):
+        return (
+            "with CPU KV offloading does not support canonical_layout: remove it from "
+            "kv_connector_extra_config."
+        )
+    return None
+
+
+def group_pool_offsets(config) -> tuple[int, ...]:
+    """Per KV cache group, the offset that turns its block ids into unique ids.
+
+    0 for a group of the global pool, G (``config.num_blocks``) for a group of the sliding
+    pool. A config that is not split gives 0 for every group.
+    """
+    sliding = config.sliding_group_ids if is_split_config(config) else ()
+    return tuple(
+        config.num_blocks if gid in sliding else 0
+        for gid in range(len(config.kv_cache_groups))
+    )
+
+
+def unique_block_id(offset: int, block_id: int) -> int:
+    """The unique id of ``block_id`` of a pool whose offset is ``offset``; the null block stays 0."""
+    return block_id + offset if block_id else 0
+
+
+def raw_block_id(offset: int, unique_id: int) -> int:
+    """The id of a pool's own numbering; the inverse of ``unique_block_id``.
+
+    Raises:
+        ValueError: If ``unique_id`` is not one of that pool's unique ids. An id of the
+            global pool handed to a sliding group is the mistake this catches.
+    """
+    if not unique_id:
+        return 0
+    raw = unique_id - offset
+    if raw <= 0:
+        raise ValueError(
+            f"block id {unique_id} is not a unique id of a pool with offset {offset}"
+        )
+    return raw
+
+
+def pool_of_unique_id(config, unique_id: int) -> tuple[int, int]:
+    """(pool, id in that pool's numbering) of a unique id; pool 0 is global, 1 sliding."""
+    if is_split_config(config) and unique_id >= config.num_blocks:
+        return 1, unique_id - config.num_blocks
+    return 0, unique_id
+
+
 def validate_split_pool_config(vllm_config: "VllmConfig") -> None:
     """Refuse a configuration the split pool does not support, with the cause.
 
@@ -195,12 +306,9 @@ def validate_split_pool_config(vllm_config: "VllmConfig") -> None:
             "--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window. "
             f"Got --kv-cache-dtype {cache_config.cache_dtype} with skip layers {skip}."
         )
-    if getattr(vllm_config, "kv_transfer_config", None) is not None:
-        raise ValueError(
-            f"{flag} does not support a KV connector (CPU offloading, NIXL): block ids of "
-            "the two pools overlap, and a connector addresses one id space. Unset "
-            "--kv-transfer-config / --kv-offloading-size, or unset the flag."
-        )
+    problem = split_pool_connector_problem(vllm_config)
+    if problem is not None:
+        raise ValueError(f"{flag} {problem}")
     from vllm import envs as vllm_envs
 
     if getattr(vllm_config, "use_v2_model_runner", False) or getattr(
@@ -210,10 +318,13 @@ def validate_split_pool_config(vllm_config: "VllmConfig") -> None:
             f"{flag} is implemented only on Neuron Model Runner V1. Unset "
             "VLLM_USE_V2_MODEL_RUNNER, or unset the flag."
         )
-    if getattr(vllm_config, "speculative_config", None) is not None:
+    from vllm_neuron.utils import dspark_stack
+
+    speculative = getattr(vllm_config, "speculative_config", None)
+    if speculative is not None and not dspark_stack.covers(speculative):
         raise ValueError(
             f"{flag} is not supported with speculative decoding. Drop the speculative "
-            "config, or unset the flag."
+            f"config, or unset the flag. (DSpark runs with it when {dspark_stack.ENV}=1.)"
         )
     requested_sliding_blocks()
     _concurrent_prefills()
@@ -364,6 +475,15 @@ def split_kv_cache_config(stock, sliding_blocks: int):
             )
         )
         per_tensor_blocks.append(n)
+
+    # A global tensor comes first. A KV connector sizes its host chunk from the first
+    # tensor's bytes per block id (``worker_kv_bytes_per_block``), and the global pool's
+    # count is ``num_blocks``; a sliding tensor first would give the wrong chunk size.
+    order = sorted(
+        range(len(new_tensors)), key=lambda i: group_of_tensor[i] not in global_ids
+    )
+    new_tensors = [new_tensors[i] for i in order]
+    per_tensor_blocks = [per_tensor_blocks[i] for i in order]
 
     fields = {
         f.name: getattr(stock, f.name) for f in dataclasses.fields(stock) if f.init
@@ -665,6 +785,26 @@ def apply_split_kv_pool_patch() -> bool:
         return hybrid(kv_cache_config, *args, **kwargs)
 
     kv_manager_module.get_kv_cache_coordinator = get_kv_cache_coordinator
+
+    original_evict = kv_manager_module.KVCacheManager.evict_blocks
+    _ORIGINALS["evict"] = original_evict
+
+    def evict_blocks(self, block_ids):
+        """Evict blocks from the prefix cache; ids are unique ids under the split.
+
+        A global id is below G and a sliding id is G or more (``pool_of_unique_id``), so
+        each pool evicts its own blocks and an id that two pools share never reaches the
+        wrong one.
+        """
+        sliding_pool = getattr(self.coordinator, "sliding_pool", None)
+        if sliding_pool is None:
+            return original_evict(self, block_ids)
+        main_pool = self.block_pool
+        boundary = main_pool.num_gpu_blocks
+        main_pool.evict_blocks({b for b in block_ids if b < boundary})
+        sliding_pool.evict_blocks({b - boundary for b in block_ids if b >= boundary})
+
+    kv_manager_module.KVCacheManager.evict_blocks = evict_blocks
     logger.info("Split KV pool patch applied (%s=1)", ENV_SPLIT_POOL)
     return True
 
@@ -684,3 +824,4 @@ def remove_split_kv_pool_patch() -> None:
         module.get_kv_cache_configs = original
     kv_utils.get_max_concurrency_for_kv_cache_config = _ORIGINALS["concurrency"]
     kv_manager_module.get_kv_cache_coordinator = _ORIGINALS["coordinator"]
+    kv_manager_module.KVCacheManager.evict_blocks = _ORIGINALS["evict"]

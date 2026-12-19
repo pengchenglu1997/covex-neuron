@@ -43,9 +43,11 @@ nki = pytest.importorskip("nki")
 ml_dtypes = pytest.importorskip("ml_dtypes")
 
 import vllm_neuron.functional.attention.attention_segmented_cte as A  # noqa: E402
+from nki.compiler.target import resolve_target, target_to_nc_version  # noqa: E402
 
 BF16 = ml_dtypes.bfloat16
-FP8 = ml_dtypes.float8_e4m3fn
+# Trn2 takes only the legacy e4m3 (the served path casts to it, UNSAFE_FP8FNCAST); trn3 takes the OCP e4m3fn.
+FP8 = ml_dtypes.float8_e4m3fn if target_to_nc_version(resolve_target()) >= 4 else ml_dtypes.float8_e4m3
 D = 128
 ATOL = 0.1
 
@@ -102,16 +104,16 @@ SW, SW_SEG, SW_S = 512, 2048, 2048
 _sliding_cache = {}
 
 
-def _run_sliding(block, prior):
+def _run_sliding(block, prior, rows=SW_S):
     """Sliding-window prefill kernel as the Ergo sliding layers call it: tp_q, tp_out, window 512, one Q
     head, one KV head, a padded block table that ends in stale block ids. Returns (kernel out, q, k, v)."""
-    key = (block, prior)
+    key = (block, prior, rows)
     if key in _sliding_cache:
         return _sliding_cache[key]
     scale = D**-0.5
     rng = np.random.default_rng(prior + 1)
-    total = prior + SW_S
-    q = rng.standard_normal((SW_S, D)).astype(BF16)
+    total = prior + rows
+    q = rng.standard_normal((rows, D)).astype(BF16)
     k = rng.standard_normal((total, D)).astype(BF16)
     v = rng.standard_normal((total, D)).astype(BF16)
 
@@ -131,7 +133,7 @@ def _run_sliding(block, prior):
 
     q_scaled = (q.astype(np.float32) * scale).astype(BF16)
     kw = dict(
-        q=q_scaled.reshape(1, SW_S, D), k_cache=kc, v_cache=vc, block_tables=table,
+        q=q_scaled.reshape(1, rows, D), k_cache=kc, v_cache=vc, block_tables=table,
         prior_tokens=np.full((1, 1), prior, np.int32), block_size=block, prior_seg_size=SW_SEG, scale=1.0,
         tp_q=True, tp_out=True, sliding_window=SW, sink=None, num_q_heads=1, k_scale=None, v_scale=None,
         allow_vector_exp=True,
@@ -139,7 +141,7 @@ def _run_sliding(block, prior):
     if A._SEGMENTED_KERNEL_HAS_FP8_PACKED:
         kw["fp8_packed"] = False
     out = nki.multi_rank_simulate(A._attention_segmented_cte_jit, world_size=1, per_rank_inputs=[((), kw)])[0]
-    out = np.asarray(out, np.float32).reshape(D, SW_S).T  # tp_out: [1, D, S]
+    out = np.asarray(out, np.float32).reshape(D, rows).T  # tp_out: [1, D, S]
     _sliding_cache[key] = (out, q_scaled, k, v)
     return _sliding_cache[key]
 
@@ -152,6 +154,18 @@ def test_sliding_prefill_matches_reference(block, prior):
     assert not np.isnan(out).any(), "NaN in the sliding-window output"
     err = np.abs(out - ref).max()
     assert err < ATOL, f"block {block} prior {prior}: max |kernel - reference| {err:.4g}"
+
+
+@pytest.mark.parametrize("rows", [512, 1024])
+@pytest.mark.parametrize("prior", [0, 2048])
+def test_sliding_prefill_tail_chunk_matches_reference(rows, prior):
+    """A prefill tail bucket (VLLM_NEURON_PREFILL_TAIL_BUCKETS): 512 or 1,024 query rows against the same
+    2,048-token KV segment the full chunk uses (the segment size does not follow the row count)."""
+    out, q_scaled, k, v = _run_sliding(32, prior, rows)
+    ref = _sliding_reference(q_scaled, k, v, prior, SW)
+    assert not np.isnan(out).any(), "NaN in the sliding-window output"
+    err = np.abs(out - ref).max()
+    assert err < ATOL, f"rows {rows} prior {prior}: max |kernel - reference| {err:.4g}"
 
 
 @pytest.mark.parametrize("prior", [0, 512, 2048])

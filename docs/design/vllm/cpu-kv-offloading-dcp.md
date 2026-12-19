@@ -487,11 +487,10 @@ Decision (C9): support it, by structure and by the tests below, and refuse every
 other method. `_validate_dcp_offloading_config` refuses a speculative method other
 than `dspark` with a message that names the method and the three ways out (DSpark,
 no offloading connector, no speculative decoding). Whether DCP allows DSpark on the
-target stays the single decision of the DCP gate: in this branch that gate still
-refuses every method ("DCP does not support speculative decoding"), so a DSpark
-server with the host tier is refused at start-up here, and passes the offloading
-check once the DSpark branch replaces the gate. The test that pins the old gate is
-skipped when `_dcp_spec_allowed` exists. EAGLE3, DFlash and MTP keep draft layers
+target stays the single decision of the DCP gate (`_dcp_spec_allowed`), and a DSpark
+server with the host tier in the sync copy mode passes the offloading check. The
+explicit async mode is refused with any speculative method. The CPU tests below
+cover the combination; a device has not run it. EAGLE3, DFlash and MTP keep draft layers
 in the paged cache or verify without the row layout; none was checked with the host
 tier, so they are refused.
 
@@ -840,7 +839,14 @@ step stall; the lock limits of a 64-rank host.
   with the offloading connector it is refused at start-up (`_validate_dcp_offloading_config`): the connector's tests
   cover plain decode only, and neither the K/V rows a rejection leaves behind nor the per-request draft ring are known
   to a copy job. Offloading is for the BF16 path without speculation.
-- The split KV pool refuses every connector (its two block pools overlap in id space, a connector addresses one).
+- The split KV pool (`VLLM_NEURON_KV_SPLIT_POOL=1`) works with this connector in sync mode (`batched_copy` on or
+  off) with DCP above 1; async mode, DCP 1 and other connectors are refused at start-up. Its two block pools both
+  number blocks from 0, so the scheduler side of the connector turns each block id into a unique one before the
+  offloading scheduler sees it (a global id as it is, a sliding id plus G, the null block stays 0) and the worker turns
+  it back per group before it copies. The regions of the two pools share host pages, so the host tier is the size of
+  the unsplit one. No new switch. With DSpark (`VLLM_NEURON_DSPARK_STACK=1`) the same holds: the rejected rows of a
+  verify step are rolled back by the scheduler in both pools, and only confirmed full blocks are stored
+  (`test/unit/vllm/test_offloading_split_pool_spec.py`).
 - Transfer totals at info level, per worker and direction: jobs, blocks, device calls, MiB, copy time, the time a
   load waited for the KV writers (async: the gate wait), and the cost per block, per MiB and per call. One line per
   direction every 30 s while jobs run (the interval since the last line) and the totals at shutdown. They answer what

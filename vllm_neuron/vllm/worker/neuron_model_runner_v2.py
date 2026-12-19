@@ -2029,11 +2029,13 @@ class NeuronModelRunnerV2:
         Raises:
             ValueError: If the buckets are invalid.
         """
-        if buckets is None:
-            return None
         from vllm_neuron.utils.bucket_utils import (
+            flat_decode_requested,
             validate_decode_context_length_buckets,
         )
+
+        if buckets is None or flat_decode_requested():
+            return None
 
         return validate_decode_context_length_buckets(buckets, self.max_model_len)
 

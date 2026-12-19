@@ -20,6 +20,7 @@ from test_dspark_verify_rows import (  # noqa: F401  (fixture and harness of the
     W,
     _case,
     _run_ranks,
+    attention_mod,
     ergo_model,
     per_thread_groups,
 )
@@ -47,7 +48,7 @@ def block_mode(monkeypatch):
     """Block mode on the two-rank harness. The model keeps rows below 4 DCP ranks (the kernel's reduce-scatter combine
     is wrong for S > 1); the torch fallback of attention_decode merges on its own, so the guard is lowered here."""
     monkeypatch.setenv("VLLM_NEURON_ERGO_VERIFY_ATTN", "block")
-    monkeypatch.setattr(ergo_model, "_BLOCK_VERIFY_MIN_DCP", 2)
+    monkeypatch.setattr(attention_mod, "_BLOCK_VERIFY_MIN_DCP", 2)
 
 
 @pytest.mark.parametrize("priors,S", CASES)

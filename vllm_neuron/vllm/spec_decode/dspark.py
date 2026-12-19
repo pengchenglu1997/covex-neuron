@@ -52,10 +52,14 @@ def spec_context_gate(max_position: int, max_context: int) -> bool:
 
 
 def dspark_num_speculative_tokens(
-    requested: int | None, block_size: int, max_num_seqs: int
+    requested: int | None,
+    block_size: int,
+    max_num_seqs: int,
+    k_table: tuple[tuple[int, int], ...] | None = None,
 ) -> int:
     """Return the drafts per step: ``requested`` (default ``block_size``), lowered
-    so that ``max_num_seqs * (K + 1) <= 256``.
+    so that ``max_num_seqs * (K + 1) <= 256``, and, with a ``k_table``, to the table's K for
+    ``max_num_seqs`` (never raised).
 
     The draft block is causal, so the first ``K`` queries of a block are exact for
     any ``K <= block_size`` and a smaller ``K`` needs no other change.
@@ -70,6 +74,10 @@ def dspark_num_speculative_tokens(
         8
         >>> dspark_num_speculative_tokens(3, 8, 32)
         3
+        >>> dspark_num_speculative_tokens(None, 8, 24, DEFAULT_K_TABLE)
+        3
+        >>> dspark_num_speculative_tokens(2, 8, 4, DEFAULT_K_TABLE)
+        2
     """
     k = block_size if requested is None else requested
     if k > block_size:
@@ -83,7 +91,94 @@ def dspark_num_speculative_tokens(
             f"DSpark verifies max_num_seqs * (K + 1) tokens per step, at most "
             f"{MAX_VERIFY_ROWS}; max_num_seqs={max_num_seqs} leaves no room for K >= 1"
         )
-    return min(k, cap)
+    k = min(k, cap)
+    if k_table:
+        k = min(k, k_from_table(k_table, max_num_seqs))
+    return k
+
+
+# Verify steps of at most this many rows (requests x (K + 1)) run the busy-expert decode kernel on one 32-token
+# chunk, or two (up to 64 rows); a step of more rows costs more chunks. The small request buckets below keep a step
+# with few requests inside this size.
+SMALL_VERIFY_ROWS = 64
+
+# Drafts per step by the most requests a server runs at once: up to 8 requests K = 7 (at most 64 verify rows), up
+# to 32 requests K = 3 (at most 128 rows, 4 decode-kernel chunks). More requests would pad a K = 7 step to the
+# prefill MoE kernel (over 128 rows), so they get K = 1.
+DEFAULT_K_TABLE = ((8, 7), (32, 3), (64, 1))
+
+
+def verify_row_buckets(
+    buckets: list[int], k: int, max_num_seqs: int, max_rows: int = SMALL_VERIFY_ROWS
+) -> list[int]:
+    """Add the request buckets whose verify step has at most ``max_rows`` rows to a ``num_seqs_buckets`` list.
+
+    A verify step runs ``bucket x (K + 1)`` rows, whatever the number of live requests, so a list such as
+    ``[24]`` pads one request to 24 x 8 = 192 rows. The added buckets are the powers of two below
+    ``max_num_seqs`` with ``bucket x (K + 1) <= max_rows`` (K = 7: 1, 2, 4, 8 = 8, 16, 32, 64 rows); the
+    given buckets are kept, so the list stays ascending and ends at ``max_num_seqs``.
+
+    Example:
+        >>> verify_row_buckets([24], 7, 24)
+        [1, 2, 4, 8, 24]
+        >>> verify_row_buckets([1, 2, 4, 8, 16, 32], 7, 32)
+        [1, 2, 4, 8, 16, 32]
+        >>> verify_row_buckets([32], 3, 32)
+        [1, 2, 4, 8, 16, 32]
+    """
+    out = set(buckets)
+    n = 1
+    while n < max_num_seqs and n * (k + 1) <= max_rows:
+        out.add(n)
+        n *= 2
+    return sorted(out)
+
+
+def parse_k_table(text: str) -> tuple[tuple[int, int], ...]:
+    """Parse ``"8:7,32:3"`` (the most running requests : drafts per step, ascending) into pairs.
+
+    ``"default"`` is :data:`DEFAULT_K_TABLE`.
+
+    Raises:
+        ValueError: A pair is malformed, a number is not positive, or the limits do not ascend.
+
+    Example:
+        >>> parse_k_table("8:7, 32:3")
+        ((8, 7), (32, 3))
+        >>> parse_k_table("default") == DEFAULT_K_TABLE
+        True
+    """
+    text = text.strip()
+    if text == "default":
+        return DEFAULT_K_TABLE
+    pairs = []
+    for item in text.split(","):
+        left, sep, right = item.strip().partition(":")
+        if not sep or not left.strip().isdigit() or not right.strip().isdigit():
+            raise ValueError(
+                f"VLLM_NEURON_DSPARK_K_TABLE must be 'default' or pairs 'max_running:K' such as '8:7,32:3', got {text!r}"
+            )
+        limit, k = int(left), int(right)
+        if limit < 1 or k < 1:
+            raise ValueError(f"VLLM_NEURON_DSPARK_K_TABLE entries must be positive, got {item.strip()!r}")
+        if pairs and limit <= pairs[-1][0]:
+            raise ValueError(f"VLLM_NEURON_DSPARK_K_TABLE limits must ascend, got {text!r}")
+        pairs.append((limit, k))
+    return tuple(pairs)
+
+
+def k_from_table(table: tuple[tuple[int, int], ...], running: int) -> int:
+    """Drafts per step for a server that runs up to ``running`` requests: the first entry whose limit holds
+    ``running``; past the last limit, the last entry's K.
+
+    Example:
+        >>> [k_from_table(DEFAULT_K_TABLE, n) for n in (1, 8, 9, 24, 32, 33, 64, 100)]
+        [7, 7, 3, 3, 3, 1, 1, 1]
+    """
+    for limit, k in table:
+        if running <= limit:
+            return k
+    return table[-1][1]
 
 
 class DSparkProposer(DFlashProposer):
@@ -117,7 +212,8 @@ class DSparkProposer(DFlashProposer):
         k = dspark_num_speculative_tokens(
             self.num_speculative_tokens,
             dflash_checkpoint_block_size(hf),
-            self.vllm_config.scheduler_config.max_num_seqs,
+            # a row budget bounds the verify rows, not max_num_seqs * (K + 1)
+            1 if envs.VLLM_NEURON_DSPARK_ROWS else self.vllm_config.scheduler_config.max_num_seqs,
         )
         if k != self.num_speculative_tokens:
             raise ValueError(
@@ -131,12 +227,13 @@ class DSparkProposer(DFlashProposer):
         start_layer_idx: int,
         target_hidden_size: int | None = None,
         compile_options: dict | None = None,
+        target_model: torch.nn.Module | None = None,
     ) -> torch.nn.Module:
         hf = self.draft_model_config.hf_config
         hf.dspark_window = self.window
         hf.dspark_ring_slots = self.num_slots
         compiled = super().compile_and_load_draft_model(
-            start_layer_idx, target_hidden_size, compile_options
+            start_layer_idx, target_hidden_size, compile_options, target_model
         )
         # super() leaves the uncompiled model in self.model.
         ring_device = (
@@ -212,10 +309,12 @@ class DSparkProposer(DFlashProposer):
         """Return the slots of finished and of preempted requests. A preempted request leaves the batch without
         finishing and recomputes when resumed (its new slot is cleared then); keeping its slot would let more
         requests than slots hold one under async scheduling."""
-        self.release_requests(
-            set(scheduler_output.finished_req_ids)
-            | set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+        done = set(scheduler_output.finished_req_ids) | set(
+            getattr(scheduler_output, "preempted_req_ids", None) or ()
         )
+        # Slot order, not set order: a set of strings iterates differently in each worker process, and with the
+        # split ring every rank must hold the same request in the same slot.
+        self.release_requests([r for r in self._slot_of if r in done])
 
     def ring_slots(
         self, req_ids: list[str] | None, batch_size: int, device: torch.device

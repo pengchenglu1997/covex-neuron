@@ -30,7 +30,7 @@ def _proposer(async_scheduling: bool, draft_output):
     p.vllm_config = types.SimpleNamespace(
         scheduler_config=types.SimpleNamespace(async_scheduling=async_scheduling)
     )
-    p._build_synthetic_inputs = lambda num_tokens, num_reqs, device=None: {}
+    p._build_synthetic_inputs = lambda num_tokens, num_reqs, device=None, spec_rows=False: {}
     p.propose = lambda **kwargs: draft_output
     return p
 

@@ -340,10 +340,20 @@ class ErgoMoE(nn.Module):
         out = out[0] if isinstance(out, (tuple, list)) else out
         return out.float()
 
-    def forward(self, x: torch.Tensor, token_mask=None) -> tuple[torch.Tensor, torch.Tensor]:
-        """x: bf16 ``[T, H]``, every token; token_mask: bool ``[T]``, False for
-        bucket padding. Returns partial sums (fp32 routed, bf16 shared)."""
+    def route_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """Route ``x`` (bf16 ``[n, H]``, this core's own rows); returns ``[n, 2k]`` fp32: the routing
+        weights, then the expert ids (below 2^24, exact in fp32), so one gather carries both."""
         weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
+        return torch.cat([weights, ids.to(torch.float32)], dim=-1)
+
+    def forward(self, x: torch.Tensor, token_mask=None, routing=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """x: bf16 ``[T, H]``, every token; token_mask: bool ``[T]``, False for
+        bucket padding; routing: ``route_rows`` of every row, gathered (None routes here).
+        Returns partial sums (fp32 routed, bf16 shared)."""
+        if routing is None:
+            weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
+        else:
+            weights, ids = routing[:, : self.top_k], routing[:, self.top_k :].to(torch.int64)
         if token_mask is not None and token_mask.shape[0] == x.shape[0]:
             weights = weights * token_mask.unsqueeze(1).to(weights.dtype)  # padding: route nowhere
         comb = dense_routing(weights, ids, self.num_experts)          # [T, E]

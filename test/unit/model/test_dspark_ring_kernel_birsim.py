@@ -146,3 +146,25 @@ def test_compiles_at_lnc_two_and_matches_reference(shape):
     ref = reference(q, kr, vr, rp, qpos, slots, window)
     assert not np.isnan(out).any()
     assert rel_err(out, ref) < REL
+
+
+@pytest.mark.parametrize("lnc", [1, 2])
+@pytest.mark.parametrize("B,R,window,hist,slots", [
+    (3, 32776, 32768, [100, 20000, 40000], [0, 2, 1]),  # 24 slots over 8 replicas
+    (4, 32776, 32768, [5, 700, 33000, 70000], [0, 1, 2, 3]),  # 32 slots
+], ids=["B3", "B4"])
+def test_split_ring_shape_compiles_and_matches_reference(B, R, window, hist, slots, lnc):
+    """``VLLM_NEURON_DSPARK_GROUP_RING`` at TP 64: one rank computes the 8 query heads of its kv head, 8 rows each."""
+    q, kr, vr, rp, qpos = make_ring(B, 1, 8, 8, R, hist, slots, window, seed=B + R)
+    vis = (rp[slots][:, None, :] <= qpos[:, :, None]) & (rp[slots][:, None, :] > qpos[:, :, None] - window)
+    mask = ra.build_ring_mask(torch.from_numpy(vis), R).float().numpy().astype(BF)
+    row_base = ra.ring_attention_row_base(torch.tensor(slots), R).numpy()
+    n_tiles = ra.ring_attention_n_tiles(torch.from_numpy(qpos.max(axis=1)), R).numpy()
+    func = getattr(ra.ring_attention_kernel, "func", ra.ring_attention_kernel)
+    kernel = StandaloneKernel(func=func, lnc=lnc, target="trn2", _enable_simulation=True)
+    out = np.asarray(kernel(q=q, k_ring=kr, v_ring=vr, mask=mask, row_base=row_base, n_tiles=n_tiles, scale=SCALE), np.float32)
+    ref = reference(q, kr, vr, rp, qpos, slots, window)
+    assert not np.isnan(out).any()
+    err = rel_err(out, ref)
+    print(f"BIRSim split ring B{B} lnc{lnc}: relative max err {err:.2e}")
+    assert err < REL
