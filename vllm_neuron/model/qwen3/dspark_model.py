@@ -308,8 +308,14 @@ class DSparkQwen3Model(DFlashQwen3Model):
         hit = back[None, :] == torch.arange(b, dtype=torch.int32, device=dev)[:, None]  # [b, B], at most one per row
         rows = (hit.to(torch.int32) * order[None, :]).sum(dim=1).to(torch.int32)
         local = self.local_slots(ring_slots)
-        slots = torch.where(hit.any(dim=1), local.index_select(0, rows.long()), torch.full_like(rows, self.num_local_slots))
-        return {"rows": rows.long(), "slots": slots, "back": back.long()}
+        # Reduce with the 0/1 hit mask instead of index_select: neuronx-cc hits NCC_ILSM902
+        # (LegalizeSundaMacro) on the split-ring gathers at batch bucket B=4.
+        slots = torch.where(
+            hit.any(dim=1),
+            (hit.to(torch.int32) * local[None, :]).sum(dim=1),
+            torch.full_like(rows, self.num_local_slots),
+        )
+        return {"rows": rows.long(), "slots": slots, "back": back.long(), "hit": hit}
 
     # -- ring --------------------------------------------------------------
 
@@ -460,7 +466,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
         split = state.get("split")
         if split is not None:  # only the rows whose ring is on this rank
             all_rows, N = ring_slots.shape[0], x.shape[0] // ring_slots.shape[0]
-            x = x.view(all_rows, N, -1).index_select(0, split["rows"]).reshape(-1, x.shape[-1])
+            x = (split["hit"].to(x.dtype) @ x.view(all_rows, -1)).reshape(-1, x.shape[-1])
             positions, cos, sin, ring_slots = split["positions"], split["cos"], split["sin"], split["slots"]
         B = ring_slots.shape[0]
         T = x.shape[0]
@@ -501,9 +507,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
             out = torch.einsum("bkgnr,brkd->bnkgd", probs, V.float())
         out = out.reshape(T, nh * hd).to(attn.dtype) @ attn.o_proj_weight
         if split is not None:  # back to the batch rows; a row of another replica adds zero to the sum below
-            out = out.view(B, N, -1)
-            out = torch.cat([out, torch.zeros_like(out[:1])], dim=0).index_select(0, split["back"])
-            out = out.reshape(all_rows * N, -1)
+            out = (split["hit"].T.to(out.dtype) @ out.view(B, -1)).reshape(all_rows * N, -1)
         if attn.world_size > 1:
             # Use the result: GroupCoordinator.all_reduce may be out of place.
             out = attn.tp_group.all_reduce(out)
@@ -530,9 +534,13 @@ class DSparkQwen3Model(DFlashQwen3Model):
         if self.ring_groups > 1:
             split = self._local_rows(ring_slots)
             B = ring_slots.shape[0]
+            hit = split["hit"]
 
             def take(t):  # [B * N, ...] -> the local rows
-                return t.view(B, -1, *t.shape[1:]).index_select(0, split["rows"]).reshape(-1, *t.shape[1:])
+                flat = t.view(B, -1)
+                if flat.is_floating_point():
+                    return (hit.to(flat.dtype) @ flat).reshape(-1, *t.shape[1:])
+                return (hit.to(flat.dtype)[:, :, None] * flat[None, :, :]).sum(dim=1).reshape(-1, *t.shape[1:])
 
             split.update(positions=take(positions), cos=take(cos), sin=take(sin))
             state["split"] = split
