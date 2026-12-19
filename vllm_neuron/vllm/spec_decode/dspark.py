@@ -185,6 +185,8 @@ class DSparkProposer(DFlashProposer):
     """DFlash proposer for a DSpark drafter, with ring-slot bookkeeping."""
 
     method_name = "dspark"
+    # DSparkQwen3ForCausalLM.forward immediately discards attn_metadata (draft KV lives in the ring).
+    uses_attn_metadata: bool = False
 
     def __init__(
         self,
@@ -324,6 +326,11 @@ class DSparkProposer(DFlashProposer):
         slots = [self._slot_for(r) for r in req_ids]
         slots += [self.scratch_slot] * (batch_size - len(slots))
         return torch.tensor(slots, dtype=torch.int32, device=device)
+
+    def _model_attn_metadata(self, attn_metadata: Any) -> dict:
+        """Strip paged-KV attn_metadata so torch.compile shares one drafter graph across ctx buckets."""
+        del attn_metadata
+        return {}
 
     def _extra_model_inputs(self, batch_size: int, device: torch.device) -> dict:
         req_ids, self._batch_req_ids = self._batch_req_ids, None

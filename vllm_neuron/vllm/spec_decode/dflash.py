@@ -190,6 +190,10 @@ class DFlashProposer:
 
     # The speculative method this proposer serves (DSparkProposer overrides it).
     method_name = "dflash"
+    # Whether the drafter's forward graph consumes paged-KV attn_metadata.
+    # DSpark keeps draft KV in its own ring and ignores attn_metadata, so stripping it avoids compiling
+    # duplicate drafter NEFFs per context bucket / KV segment size.
+    uses_attn_metadata: bool = True
 
     def __init__(
         self,
@@ -641,6 +645,10 @@ class DFlashProposer:
         self._target_weights_aliased = True
         logger.info("Prepared fused DFlash model forward with target head")
 
+    def _model_attn_metadata(self, attn_metadata: AttentionMetadata) -> Any:
+        """Attention metadata passed to the compiled draft model."""
+        return attn_metadata
+
     def propose(
         self,
         target_token_ids: torch.Tensor,
@@ -681,7 +689,9 @@ class DFlashProposer:
             sampling.
         """
         assert self.model is not None
-        assert attn_metadata, "DFlash requires draft attention metadata"
+        if self.uses_attn_metadata:
+            assert attn_metadata, "DFlash requires draft attention metadata"
+        model_attn_metadata = self._model_attn_metadata(attn_metadata)
         _ = target_token_ids
         model = model_override if model_override is not None else self.model
 
@@ -729,7 +739,7 @@ class DFlashProposer:
                 target_positions=target_positions,
                 target_hidden_states=target_hidden_states,
                 last_token_indices=last_token_indices,
-                attn_metadata=attn_metadata,
+                attn_metadata=model_attn_metadata,
                 raw_sampled_token_ids=raw_sampled_token_ids,
                 prev_sampled_token_ids=prev_sampled_token_ids,
                 prev_num_draft_tokens=prev_num_draft_tokens,

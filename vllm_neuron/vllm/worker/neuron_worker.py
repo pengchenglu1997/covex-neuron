@@ -2930,8 +2930,14 @@ class NeuronWorker(WorkerBase):
         Each job passes the arguments the parent warmup would, largest first.
         """
         runner = self.model_runner
+        uses_attn_md = getattr(runner.drafter, "uses_attn_metadata", True)
         args = []
+        seen_prefill: set[int] = set()
         for bucket_size, kv_seg_size in sorted(prefill_buckets, reverse=True):
+            if not uses_attn_md:
+                if bucket_size in seen_prefill:
+                    continue
+                seen_prefill.add(bucket_size)
             inputs = runner._build_prefill_synthetic_inputs(bucket_size, kv_seg_size)
             # The request slots the warmup gives the drafter's prefill graph (more than one when prefill is packed).
             args.append(
@@ -2961,12 +2967,18 @@ class NeuronWorker(WorkerBase):
         tokens; with it the graphs of ``runner._rows_variants`` (the warmup's own list)."""
         runner = self.model_runner
         rows_on = self._rows_on()
+        uses_attn_md = getattr(runner.drafter, "uses_attn_metadata", True)
         # Each request carries the bonus token plus the speculative tokens.
         tokens_per_req = 1 + runner.speculative_config.num_speculative_tokens
         out = []
+        seen: set[tuple[int, int, bool]] = set()
         for batch_size, ctx_bucket in targets:
             if rows_on:
                 for variant in runner._rows_variants(batch_size):
+                    key = (variant.draft_tokens, batch_size, bool(variant.spec_rows))
+                    if not uses_attn_md and key in seen:
+                        continue
+                    seen.add(key)
                     out.append(
                         (
                             variant.draft_tokens,
@@ -2977,6 +2989,10 @@ class NeuronWorker(WorkerBase):
                     )
                 continue
             num_tokens = batch_size * tokens_per_req
+            key = (num_tokens, batch_size, False)
+            if not uses_attn_md and key in seen:
+                continue
+            seen.add(key)
             attn_metadata = runner._build_warmup_attention_metadata(
                 num_tokens=num_tokens, num_reqs=batch_size, ctx_bucket=ctx_bucket
             )
@@ -3032,7 +3048,13 @@ class NeuronWorker(WorkerBase):
                 "_extract_prefill_drafter_graphs called without a drafter "
                 "attached; gate the call on self.model_runner.drafter."
             )
+        uses_attn_md = getattr(self.model_runner.drafter, "uses_attn_metadata", True)
+        seen_prefill: set[int] = set()
         for bucket_size, kv_seg_size in buckets:
+            if not uses_attn_md:
+                if bucket_size in seen_prefill:
+                    continue
+                seen_prefill.add(bucket_size)
             kwargs = self.model_runner._build_prefill_synthetic_inputs(
                 bucket_size, kv_seg_size
             )
