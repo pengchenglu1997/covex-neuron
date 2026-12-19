@@ -256,7 +256,7 @@ def prompt(seed: int, length: int = 64) -> list[int]:
     return [seed * 1000 + i for i in range(length)]
 
 
-@pytest.fixture(params=["sync", "batched"])
+@pytest.fixture(params=["sync", "batched", "async"])
 def mode(request):
     return request.param
 
@@ -469,15 +469,28 @@ def fail_jobs(cluster, rank_index: int, *, loads: bool):
 
     worker = cluster.ranks[rank_index].connector.connector_worker.worker
     name = "submit_load" if loads else "submit_store"
-    original = getattr(worker, name)
+    original_submit = getattr(worker, name)
+    original_finished = worker.get_finished
+    fail_ids: set[int] = set()
 
-    def failing(*args):
-        ok = original(*args)
-        worker._finished[-1] = dataclasses.replace(worker._finished[-1], success=False)
-        return ok
+    def failing_submit(job_id, *args):
+        fail_ids.add(job_id)
+        return original_submit(job_id, *args)
 
-    setattr(worker, name, failing)
-    return lambda: setattr(worker, name, original)
+    def failing_finished():
+        return [
+            dataclasses.replace(r, success=False) if r.job_id in fail_ids else r
+            for r in original_finished()
+        ]
+
+    setattr(worker, name, failing_submit)
+    worker.get_finished = failing_finished
+
+    def undo():
+        setattr(worker, name, original_submit)
+        worker.get_finished = original_finished
+
+    return undo
 
 
 def test_a_load_that_fails_is_computed_instead_and_the_oracle_agrees(make_cluster, mode, geometry):
@@ -539,12 +552,12 @@ def test_the_covered_combination_is_accepted(geometry):
     assert sp.split_pool_connector_problem(cfg(geometry)) is None
     assert sp.split_pool_connector_problem(cfg(geometry, batched_copy=True)) is None
     assert sp.split_pool_connector_problem(cfg(geometry, xfer_mode="sync")) is None
+    assert sp.split_pool_connector_problem(cfg(geometry, xfer_mode="async")) is None
 
 
 @pytest.mark.parametrize(
     "extra, match",
     [
-        ({"xfer_mode": "async"}, "sync copy mode"),
         ({"blocks_per_chunk": 2}, "one KV block per chunk"),
         ({"canonical_layout": True}, "canonical_layout"),
     ],
@@ -552,6 +565,15 @@ def test_the_covered_combination_is_accepted(geometry):
 def test_the_rest_is_refused(geometry, extra, match):
     problem = sp.split_pool_connector_problem(cfg(geometry, **extra))
     assert problem is not None and match in problem, problem
+
+
+def test_async_is_refused_with_speculative_or_whole_pool_kv_write(geometry, monkeypatch):
+    config = cfg(geometry, xfer_mode="async")
+    config.speculative_config = object()
+    assert "sync copy mode" in sp.split_pool_connector_problem(config)
+    config = cfg(geometry, xfer_mode="async")
+    monkeypatch.setenv("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "0")
+    assert "in-place KV writes" in sp.split_pool_connector_problem(config)
 
 
 def test_dcp_1_and_another_connector_are_refused(geometry):
@@ -565,7 +587,7 @@ def test_dcp_1_and_another_connector_are_refused(geometry):
     assert sp.split_pool_connector_problem(config) is None
 
 
-def test_the_platform_check_accepts_the_covered_combination_and_refuses_async(
+def test_the_platform_check_accepts_sync_and_async_and_refuses_async_with_spec(
     geometry, monkeypatch
 ):
     # The stand-in model may be given either runner; the split pool is for V1, which serves Ergo.
@@ -575,5 +597,7 @@ def test_the_platform_check_accepts_the_covered_combination_and_refuses_async(
     config.cache_config.kv_cache_dtype_skip_layers = ["sliding_window"]
     sp.validate_split_pool_config(config)
     config.kv_transfer_config.kv_connector_extra_config["xfer_mode"] = "async"
+    sp.validate_split_pool_config(config)
+    config.speculative_config = object()
     with pytest.raises(ValueError, match="sync copy mode"):
         sp.validate_split_pool_config(config)

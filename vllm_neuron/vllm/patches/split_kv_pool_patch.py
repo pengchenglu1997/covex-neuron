@@ -67,12 +67,14 @@ host chunk is one block of one group; the regions of the two pools share their h
 so a chunk of either pool takes the same bytes.
 
 Covered with a connector (``split_pool_connector_problem``): the CPU offloading connector,
-sync copy mode (``batched_copy`` on or off), decode context parallelism, one KV block per
-chunk.
+sync (``batched_copy`` on or off) or async (``nrta``, when speculative decoding is off and
+``VLLM_NEURON_ERGO_KV_WRITE_KERNEL`` is not ``0`` so packed-FP8 KV writes stay in place)
+copy modes, decode context parallelism, one KV block per chunk.
 
 Refused
 -------
-Any other KV connector (NIXL, a multi-connector), the async copy mode, DCP 1, Model Runner
+Any other KV connector (NIXL, a multi-connector), async copy mode with speculative decoding
+or ``VLLM_NEURON_ERGO_KV_WRITE_KERNEL=0``, DCP 1, Model Runner
 V2, speculative decoding (DSpark runs with it when ``VLLM_NEURON_DSPARK_STACK=1``; see
 ``vllm_neuron/utils/dspark_stack.py``), and any model without exactly one dtype per pool (FP8 global,
 BF16 sliding).
@@ -233,10 +235,16 @@ def split_pool_connector_problem(vllm_config: "VllmConfig") -> str | None:
 
     extra = kv_config.kv_connector_extra_config or {}
     if _requested_xfer_mode(extra) == "async":
-        return (
-            'with CPU KV offloading supports the sync copy mode only: set "xfer_mode" '
-            'to "sync" in kv_connector_extra_config.'
-        )
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            return (
+                'with CPU KV offloading and speculative decoding supports the sync copy '
+                'mode only: set "xfer_mode" to "sync" in kv_connector_extra_config.'
+            )
+        if os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "0":
+            return (
+                "with async CPU KV offloading needs in-place KV writes "
+                "(VLLM_NEURON_ERGO_KV_WRITE_KERNEL != 0): unset it or use sync copy mode."
+            )
     if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
         return (
             "with CPU KV offloading stores one KV block per chunk: remove "
