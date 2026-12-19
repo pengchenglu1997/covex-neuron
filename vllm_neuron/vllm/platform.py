@@ -2831,6 +2831,7 @@ class NeuronPlatform(Platform):
             spec.num_speculative_tokens = k_fitted
         cls._fit_dspark_verify_buckets(vllm_config)
         cls._fit_dspark_synthetic_acceptance(vllm_config)
+        cls._validate_dspark_probabilistic_acceptance(vllm_config)
 
     @classmethod
     def _fit_dspark_verify_buckets(cls, vllm_config) -> None:
@@ -2905,6 +2906,49 @@ class NeuronPlatform(Platform):
         spec.synthetic_acceptance_rates = fit_synthetic_rates(
             list(spec.synthetic_acceptance_rates), spec.num_speculative_tokens
         )
+
+    @classmethod
+    def _validate_dspark_probabilistic_acceptance(cls, vllm_config) -> None:
+        """Validate ``draft_sample_method='probabilistic'`` and ``rejection_sample_method='block'``
+        for DSpark on the Neuron V1 runner."""
+        spec = vllm_config.speculative_config
+        draft_method = getattr(spec, "draft_sample_method", None) or "greedy"
+        rejection_method = getattr(spec, "rejection_sample_method", None) or "standard"
+        if draft_method not in ("greedy", "probabilistic"):
+            raise ValueError(
+                f"DSpark supports draft_sample_method 'greedy' or 'probabilistic'; "
+                f"got {draft_method!r}."
+            )
+        if rejection_method not in ("standard", "block", "synthetic"):
+            raise ValueError(
+                f"DSpark supports rejection_sample_method 'standard', 'block' or "
+                f"'synthetic'; got {rejection_method!r}."
+            )
+        if rejection_method == "synthetic":
+            # InferenceX throughput runs set rejection_sample_method='synthetic' while
+            # keeping draft_sample_method='probabilistic' from the eval recipe.
+            # _fit_dspark_synthetic_acceptance already validated synthetic support.
+            return
+        if draft_method != "probabilistic" and rejection_method != "block":
+            return
+        if getattr(spec, "enable_adaptive_verification", False):
+            raise ValueError(
+                "enable_adaptive_verification is not supported with probabilistic "
+                "DSpark drafting or block rejection on Neuron."
+            )
+        from vllm_neuron.model.registry import get_models
+
+        models = dict(get_models())
+        archs = getattr(vllm_config.model_config, "architectures", None) or []
+        if not any(
+            getattr(models.get(arch), "supports_probabilistic_acceptance", False)
+            for arch in archs
+        ):
+            raise ValueError(
+                f"DSpark probabilistic drafting / block verification needs a target "
+                f"model with supports_probabilistic_acceptance=True; "
+                f"{archs or 'this model'} does not implement it."
+            )
 
     @classmethod
     def _dcp_spec_allowed(cls, vllm_config) -> bool:

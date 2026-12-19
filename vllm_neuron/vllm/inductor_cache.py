@@ -382,6 +382,32 @@ def build_fingerprint_inputs(
         # The verify and drafter graphs take the listed row counts (and K as configured): other graphs, listed while on.
         switches["VLLM_NEURON_DSPARK_ROWS"] = os.environ["VLLM_NEURON_DSPARK_ROWS"].replace(" ", "")
         switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(spec.num_speculative_tokens)
+    if spec is not None:
+        # Upstream SpeculativeConfig.compile_factors() excludes draft_sample_method,
+        # rejection_sample_method, draft_temperature_scale and synthetic_acceptance_rates
+        # because GPU sampling runs outside the model graph. On Neuron both sampling and
+        # rejection run inside the traced target and drafter graphs, so non-default
+        # speculative sampling modes must select their own compile-cache fingerprint.
+        draft_method = getattr(spec, "draft_sample_method", None) or "greedy"
+        rej_method = getattr(spec, "rejection_sample_method", None) or "standard"
+        draft_temp_scale = getattr(spec, "draft_temperature_scale", None)
+        if draft_method != "greedy":
+            switches["SPEC_DRAFT_SAMPLE_METHOD"] = str(draft_method)
+            switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(
+                getattr(spec, "num_speculative_tokens", None)
+            )
+        if rej_method != "standard":
+            switches["SPEC_REJECTION_SAMPLE_METHOD"] = str(rej_method)
+            switches["DSPARK_NUM_SPECULATIVE_TOKENS"] = str(
+                getattr(spec, "num_speculative_tokens", None)
+            )
+        if draft_temp_scale is not None:
+            switches["SPEC_DRAFT_TEMPERATURE_SCALE"] = str(draft_temp_scale)
+        syn_rates = getattr(spec, "synthetic_acceptance_rates", None)
+        if rej_method == "synthetic" and syn_rates:
+            switches["SPEC_SYNTHETIC_ACCEPTANCE_RATES"] = ",".join(
+                f"{float(r):.6g}" for r in syn_rates
+            )
     if switches:  # absent when unset, so the default fingerprint does not change
         inputs["model_switches"] = switches
     return inputs

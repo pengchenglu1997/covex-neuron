@@ -50,7 +50,7 @@ declare -A FILES
 FILES[ergo]="contrib/models/ergo/test/unit test/unit/vllm/test_dcp_sliding_window.py"
 FILES[fp8]="test/unit/vllm/test_kv_cache_dtype_skip_layers.py test/unit/vllm/core/test_dcp_bucket_stride.py test/unit/vllm/test_split_kv_pool.py test/unit/test_segmented_cp_heads.py"
 FILES[sched]="test/unit/core/test_scheduler_prefill_decode_interleave.py test/unit/core/test_scheduler_interleave_spec_decode.py test/unit/core/test_scheduler_ttft_guard.py test/unit/core/test_scheduler_dcp_prefix_align_spec.py"
-FILES[dspark]="test/unit/model/test_dspark_drafter.py test/unit/vllm/test_dspark_v1_policy.py test/unit/vllm/test_dcp_prefill_alignment.py test/unit/vllm/test_dcp_spec_headroom.py"
+FILES[dspark]="test/unit/model/test_dspark_drafter.py test/unit/model/test_probabilistic_rejection_sampler.py test/unit/vllm/test_dspark_v1_policy.py test/unit/vllm/test_dcp_prefill_alignment.py test/unit/vllm/test_dcp_spec_headroom.py"
 FILES[offload]="test/unit/vllm/test_offloading_dcp_worker.py test/unit/vllm/test_offloading_dcp_registration.py test/unit/vllm/test_offloading_dcp_scheduler.py test/unit/vllm/test_offloading_dcp_platform.py test/unit/vllm/test_offloading_cpu_mode_sync.py test/unit/vllm/test_offloading_transfer_stats.py"
 FILES[diag]="test/unit/core/test_scheduler_diag_trace.py test/unit/core/test_scheduler_eviction_log.py test/unit/core/test_scheduler_step_trace.py"
 FILES[e2e]="contrib/models/ergo/test/unit/test_tiny_e2e_fp8.py"

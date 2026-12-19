@@ -525,9 +525,14 @@ class DFlashProposer:
         ):
             draft_hf_config.hidden_size = target_hidden_size
 
+        draft_sample_method = (
+            getattr(self.speculative_config, "draft_sample_method", None) or "greedy"
+        )
         on_device_sampling_config = None
         if self.on_device_sampling:
-            on_device_sampling_config = OnDeviceSamplingConfig(all_greedy=True)
+            on_device_sampling_config = OnDeviceSamplingConfig(
+                all_greedy=(draft_sample_method != "probabilistic")
+            )
         neuron_config = NeuronConfig(
             on_device_sampling_config=on_device_sampling_config,
         )

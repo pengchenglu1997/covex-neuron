@@ -95,6 +95,8 @@ class DSparkConfig(DFlashConfig):
     # Ring geometry, set by the proposer on the HF config before construction.
     dspark_window: int = 4096
     dspark_ring_slots: int = 1
+    dspark_draft_sample_method: str = "greedy"
+    dspark_draft_temperature_scale: float | None = None
 
     @classmethod
     def from_configs(cls, hf_config, neuron_config: NeuronConfig = None):
@@ -561,6 +563,9 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         # Drafts per step; the proposer sets the configured value. A causal block
         # makes the first K queries of a longer block exact, so any K <= block_size works.
         self.num_speculative_tokens = config.block_size
+        self.draft_sample_method = config.dspark_draft_sample_method
+        self.draft_temperature_scale = config.dspark_draft_temperature_scale
+        self.register_buffer("draft_probs_ring", None, persistent=False)
         tp = self.tp_group.device_group
         self.markov_w1 = VocabDimShardedEmbedding(
             vocab_size=config.vocab_size,
@@ -600,6 +605,27 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 self.on_device_sampling_config, process_group=self.tp_group.device_group
             )
 
+    def allocate_draft_probs_ring(self, device: torch.device) -> None:
+        """Allocate ``[num_slots + 1, K, V_local]`` float32 buffer for probabilistic draft probs."""
+        if self.draft_sample_method != "probabilistic":
+            self.draft_probs_ring = None
+            return
+        local_vocab = (
+            self.config.vocab_size
+            if self.on_device_sampling_config is None
+            else self.config.vocab_size // self.world_size
+        )
+        self.draft_probs_ring = torch.zeros(
+            (self.model.num_slots + 1, self.num_speculative_tokens, local_vocab),
+            dtype=torch.float32,
+            device=device,
+        )
+
+    def draft_probs_bytes(self) -> int:
+        if self.draft_probs_ring is None:
+            return 0
+        return self.draft_probs_ring.nbytes
+
     @classmethod
     def from_configs(
         cls, config, start_layer_idx: int = 0, neuron_config: NeuronConfig | None = None
@@ -624,6 +650,7 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         req_indices_per_token: torch.Tensor,
         cur_num_draft_tokens: torch.Tensor,
         ring_slots: torch.Tensor,
+        draft_temperatures: torch.Tensor | None = None,
     ):
         """Store this step's context K/V, draft K tokens per request.
 
@@ -703,10 +730,48 @@ class DSparkQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         base_logits = self.lm_head(hidden).view(B, K, -1)
         drafts, prev = [], anchor
         rank = try_get_rank_in_group_tensor(self.tp_group)
-        for i in range(K):
-            bias = self.markov_w2(self.markov_w1(prev, scatter_tokens=False, rank=rank))
-            drafts.append(self._sample_draft_tokens(base_logits[:, i] + bias))
-            prev = drafts[-1]
+        if self.draft_sample_method == "probabilistic":
+            from vllm_neuron.nn.rejection_sampler import draft_sample_step
+
+            if draft_temperatures is None:
+                temps = torch.ones(B, dtype=torch.float32, device=device)
+            else:
+                temps = draft_temperatures.to(dtype=torch.float32, device=device)
+            if self.draft_temperature_scale is not None:
+                scale = float(self.draft_temperature_scale)
+                temps = torch.where(
+                    temps < 1e-5,
+                    torch.zeros_like(temps),
+                    (temps * scale).clamp_min(0.01),
+                )
+            pg = (
+                self.tp_group.device_group
+                if self.on_device_sampling_config is not None
+                else None
+            )
+            slot_idx = ring_slots.long()
+            for i in range(K):
+                bias = self.markov_w2(
+                    self.markov_w1(prev, scatter_tokens=False, rank=rank)
+                )
+                tok_i, q_local_i = draft_sample_step(
+                    base_logits[:, i] + bias,
+                    temperature=temps,
+                    process_group=pg,
+                    tp_rank=rank,
+                )
+                if self.draft_probs_ring is not None:
+                    col_i = torch.full_like(slot_idx, i)
+                    self.draft_probs_ring.index_put_((slot_idx, col_i), q_local_i)
+                drafts.append(tok_i)
+                prev = tok_i
+        else:
+            for i in range(K):
+                bias = self.markov_w2(
+                    self.markov_w1(prev, scatter_tokens=False, rank=rank)
+                )
+                drafts.append(self._sample_draft_tokens(base_logits[:, i] + bias))
+                prev = drafts[-1]
         drafts = torch.stack(drafts, dim=1).to(torch.int32)
         out = torch.cat([anchor.view(B, 1), drafts], dim=1)
         if self._return_logits:

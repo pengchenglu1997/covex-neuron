@@ -112,6 +112,9 @@ class ErgoForCausalLM(nn.Module):
     # The verify graph applies speculative_config rejection_sample_method
     # "synthetic" (model.py, ErgoForCausalLM.__init__ and forward).
     supports_synthetic_acceptance = True
+    # The verify graph also applies probabilistic draft verification ("standard"
+    # and "block" rejection over vocab-sharded logits and draft probabilities).
+    supports_probabilistic_acceptance = True
 
     def __init__(
         self,

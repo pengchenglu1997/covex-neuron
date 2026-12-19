@@ -25,7 +25,6 @@ the decoder layer, the model, the loader and the registration, and imports the m
 
 import hashlib
 import logging
-import math
 import os
 
 import numpy as np
@@ -436,6 +435,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
     # --kv-cache-dtype-skip-layers: _load_kv_cache_scales and the attention
     # read/write follow kv_cache_dtype_for_layer per layer (the runner checks this).
     supports_kv_cache_dtype_skip_layers = True
+    supports_probabilistic_acceptance = True
 
     def __init__(self, config: ErgoConfig):
         super().__init__()
@@ -494,9 +494,24 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         # speculative_config rejection_sample_method="synthetic": per-position
         # conditional rates for the traced rejection sampler (None => real
         # acceptance). Read at construction, where the worker sets the vLLM config.
-        from vllm_neuron.nn.rejection_sampler import resolve_synthetic_conditional_rates
+        from vllm_neuron.nn.rejection_sampler import (
+            resolve_spec_sampling_mode,
+            resolve_synthetic_conditional_rates,
+        )
 
         self._synthetic_conditional_rates = resolve_synthetic_conditional_rates()
+        (
+            self._draft_sample_method,
+            self._rejection_sample_method,
+            _,
+        ) = resolve_spec_sampling_mode()
+        self._use_probabilistic_rejection = (
+            self._rejection_sample_method != "synthetic"
+            and (
+                self._draft_sample_method == "probabilistic"
+                or self._rejection_sample_method == "block"
+            )
+        )
         self._log_decode_opt_level()
 
     def _log_decode_opt_level(self) -> None:
@@ -553,6 +568,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
+        draft_probs: torch.Tensor | None = None,
         **kwargs,
     ):
         positions = positions.to(torch.int32)
@@ -584,8 +600,23 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         # parsing): with aux states the runner expects them in second place.
         if self.on_device_sampling_config is None:
             return (logits.float(), aux) if aux is not None else logits.float()
-        sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
         gathered = self.tp_group.all_gather(logits, dim=1) if self._gather_logits else None
+        if spec_decode_metadata is not None and self._use_probabilistic_rejection:
+            from vllm_neuron.nn.rejection_sampler import probabilistic_rejection_sampler
+
+            accepted = probabilistic_rejection_sampler(
+                spec_decode_metadata,
+                logits,
+                sampling_params=sampling_params,
+                draft_probs=draft_probs,
+                rejection_method=self._rejection_sample_method,
+                process_group=self.tp_group.device_group,
+                tp_rank=rank,
+                logit_mask=logit_mask,
+                max_top_k=getattr(self.on_device_sampling_config, "max_top_k", 256),
+            )
+            return (accepted, aux, gathered) if aux is not None else accepted
+        sampled = self.sampler(logits, sampling_params, logit_mask=logit_mask, tp_rank=rank)
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
 
@@ -647,7 +678,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         A warning with the reason when the switch is on and a layer falls back to the library kernel."""
         if not decode_exact():
             return
-        glob = [(i, l.self_attn) for i, l in enumerate(self.model.layers) if l.self_attn.sliding_window is None]
+        glob = [
+            (i, layer.self_attn)
+            for i, layer in enumerate(self.model.layers)
+            if layer.self_attn.sliding_window is None
+        ]
         reasons: dict[str, list[int]] = {}
         for i, a in glob:
             if a.num_kv_heads_per_rank != 1:

@@ -6931,6 +6931,14 @@ class NeuronModelRunner(
             rank=rank_tensor,
             logit_mask=dummy_logit_mask,
         )
+        if spec_decode_enabled and getattr(self, "on_device_sampling", False):
+            gather_fn = getattr(self.drafter, "draft_probs_for_batch", None)
+            if callable(gather_fn):
+                warmup_draft_probs = gather_fn(
+                    None, batch_size, spec_decode_metadata.max_spec_len, device
+                )
+                if warmup_draft_probs is not None:
+                    decode_warmup_kwargs["draft_probs"] = warmup_draft_probs
         # Always inject prev-step kwargs when the model is decorated. The
         # decorator's prologue calls
         # ``correct_spec_decode_positions_and_slot_mapping`` unconditionally
@@ -9674,6 +9682,23 @@ class NeuronModelRunner(
         if isinstance(self._async_reorder_kwargs, dict):
             model_kwargs.update(self._async_reorder_kwargs)
         model_kwargs["logit_mask"] = logit_mask
+        if spec_decode_metadata is not None and self.on_device_sampling:
+            gather_fn = getattr(self.drafter, "draft_probs_for_batch", None)
+            if callable(gather_fn):
+                padded_bs = spec_decode_metadata.bonus_logits_indices.shape[0]
+                req_ids_now = (
+                    list(self.input_batch.req_ids)
+                    if self.input_batch is not None
+                    else None
+                )
+                draft_probs = gather_fn(
+                    req_ids_now,
+                    padded_bs,
+                    spec_decode_metadata.max_spec_len,
+                    self.device,
+                )
+                if draft_probs is not None:
+                    model_kwargs["draft_probs"] = draft_probs
         if rotary_position_ids is not None:
             model_kwargs["rotary_position_ids"] = rotary_position_ids.to(self.device)
 
@@ -11112,6 +11137,61 @@ class NeuronModelRunner(
                 return sampler_output
 
             # CPU rejection sampling
+            rej_method_cfg = getattr(
+                self.speculative_config, "rejection_sample_method", "standard"
+            )
+            if (
+                self.speculative_config is not None
+                and rej_method_cfg != "synthetic"
+                and (
+                    getattr(self.speculative_config, "draft_sample_method", "greedy")
+                    == "probabilistic"
+                    or rej_method_cfg == "block"
+                )
+            ):
+                from vllm_neuron.nn.rejection_sampler import (
+                    probabilistic_rejection_sampler,
+                )
+
+                padded_bs = spec_decode_metadata.bonus_logits_indices.shape[0]
+                cpu_params = build_sampling_params_tensor(
+                    sampling_metadata,
+                    self.input_batch.num_reqs,
+                    model_output_tensor.device,
+                )
+                if cpu_params.shape[0] < padded_bs:
+                    cpu_params = torch.nn.functional.pad(
+                        cpu_params, (0, 0, 0, padded_bs - cpu_params.shape[0]), value=0
+                    )
+                cpu_params = self._maybe_replicate_for_spec_decode(
+                    cpu_params, spec_decode_metadata
+                )
+                gather_fn = getattr(self.drafter, "draft_probs_for_batch", None)
+                cpu_draft_probs = (
+                    gather_fn(
+                        list(self.input_batch.req_ids),
+                        padded_bs,
+                        spec_decode_metadata.max_spec_len,
+                        model_output_tensor.device,
+                    )
+                    if callable(gather_fn)
+                    else None
+                )
+                raw_rej = probabilistic_rejection_sampler(
+                    spec_decode_metadata,
+                    model_output_tensor,
+                    sampling_params=cpu_params,
+                    draft_probs=cpu_draft_probs,
+                    rejection_method=getattr(
+                        self.speculative_config, "rejection_sample_method", "standard"
+                    ),
+                )
+                output_token_ids = self._parse_rejection_sampling_output(
+                    raw_rej,
+                    self.input_batch.vocab_size,
+                )
+                return SamplerOutput(output_token_ids, None)
+
             # When indexing with a tensor (bonus_logits_indices), PyTorch
             # creates a new tensor with separate storage from the original
             # logits tensor. This means any in-place operations on bonus_logits
@@ -11455,6 +11535,11 @@ class NeuronModelRunner(
         if isinstance(self.drafter, DSparkProposer):
             # The DSpark ring is keyed by request; rows follow input_batch order.
             async_spec_kwargs["req_ids"] = list(self.input_batch.req_ids)
+            if self.drafter.draft_sample_method == "probabilistic":
+                req_params = build_sampling_params_tensor(
+                    self.input_batch.sampling_metadata, num_reqs, self.device
+                )
+                async_spec_kwargs["draft_temperatures"] = req_params[:, 2]
 
         draft_token_ids, drafts_only = self.drafter.propose(
             target_token_ids=input_ids,

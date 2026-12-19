@@ -200,6 +200,17 @@ class DSparkProposer(DFlashProposer):
         self._slot_of: dict[str, int] = {}
         self._free_slots = list(range(self.num_slots))
         self._batch_req_ids: list[str] | None = None
+        self._batch_temperatures: torch.Tensor | None = None
+        self.draft_sample_method = (
+            getattr(self.speculative_config, "draft_sample_method", None) or "greedy"
+        )
+        self.rejection_sample_method = (
+            getattr(self.speculative_config, "rejection_sample_method", None)
+            or "standard"
+        )
+        self.draft_temperature_scale = getattr(
+            self.speculative_config, "draft_temperature_scale", None
+        )
         logger.info(
             "DSpark: K=%d drafts per step, window %d, %d ring slots",
             self.num_speculative_tokens,
@@ -232,6 +243,8 @@ class DSparkProposer(DFlashProposer):
         hf = self.draft_model_config.hf_config
         hf.dspark_window = self.window
         hf.dspark_ring_slots = self.num_slots
+        hf.dspark_draft_sample_method = self.draft_sample_method
+        hf.dspark_draft_temperature_scale = self.draft_temperature_scale
         compiled = super().compile_and_load_draft_model(
             start_layer_idx, target_hidden_size, compile_options, target_model
         )
@@ -241,6 +254,8 @@ class DSparkProposer(DFlashProposer):
         )
         backbone = self.model.model
         backbone.allocate_ring(ring_device)
+        if self.rejection_sample_method != "synthetic":
+            self.model.allocate_draft_probs_ring(ring_device)
         fused = backbone._fused_kv_weight
         logger.info(
             "DSpark: ring %d bytes per core (%.1f MiB: %d layers x %d slots + scratch x %d rows, window %d), "
@@ -327,10 +342,64 @@ class DSparkProposer(DFlashProposer):
 
     def _extra_model_inputs(self, batch_size: int, device: torch.device) -> dict:
         req_ids, self._batch_req_ids = self._batch_req_ids, None
-        return {"ring_slots": self.ring_slots(req_ids, batch_size, device)}
+        temps, self._batch_temperatures = self._batch_temperatures, None
+        extra: dict[str, Any] = {
+            "ring_slots": self.ring_slots(req_ids, batch_size, device)
+        }
+        if self.draft_sample_method == "probabilistic":
+            if temps is None:
+                t = torch.ones(batch_size, dtype=torch.float32, device=device)
+            else:
+                t = temps.to(dtype=torch.float32, device=device).reshape(-1)
+                if t.shape[0] < batch_size:
+                    pad = torch.ones(
+                        batch_size - t.shape[0], dtype=torch.float32, device=device
+                    )
+                    t = torch.cat([t, pad], dim=0)
+                elif t.shape[0] > batch_size:
+                    t = t[:batch_size]
+            extra["draft_temperatures"] = t
+        return extra
 
-    def propose(self, *args: Any, req_ids: list[str] | None = None, **kwargs: Any):
+    def draft_probs_for_batch(
+        self,
+        req_ids: list[str] | None,
+        batch_size: int,
+        max_spec_len: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Gather ``[batch_size, max_spec_len, V_local]`` cached draft probabilities
+        for the current verify batch (without allocating ring slots for new requests)."""
+        if (
+            self.draft_sample_method != "probabilistic"
+            or self.rejection_sample_method == "synthetic"
+        ):
+            return None
+        base = getattr(self.model, "_orig_mod", self.model)
+        ring = getattr(base, "draft_probs_ring", None)
+        if ring is None:
+            return None
+        if ring.is_meta:
+            return torch.zeros(
+                (batch_size, max_spec_len, ring.shape[-1]),
+                dtype=torch.float32,
+                device=device,
+            )
+        ids = list(req_ids or [])[:batch_size]
+        slots = [self._slot_of.get(r, self.scratch_slot) for r in ids]
+        slots += [self.scratch_slot] * (batch_size - len(slots))
+        slot_t = torch.tensor(slots, dtype=torch.long, device=ring.device)
+        return ring.index_select(0, slot_t)[:, :max_spec_len, :].to(device)
+
+    def propose(
+        self,
+        *args: Any,
+        req_ids: list[str] | None = None,
+        draft_temperatures: torch.Tensor | None = None,
+        **kwargs: Any,
+    ):
         """As :meth:`DFlashProposer.propose`; ``req_ids`` names the batch rows in
         order (None for warmup: every row then uses the scratch slot)."""
         self._batch_req_ids = req_ids
+        self._batch_temperatures = draft_temperatures
         return super().propose(*args, **kwargs)
