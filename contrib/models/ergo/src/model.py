@@ -94,6 +94,16 @@ _SHARD_LAYOUT = 2  # bump when a weight loader changes its output
 # The join copies both (128 MiB for a chunk of 2,048 in FP32) and the sum is split again at once; a second collective
 # costs less than the copy by the published collective times. Off by default: no device timing yet.
 _PREFILL_SPLIT_REDUCE = os.environ.get("VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE", "0") == "1"
+# Fused LNC2 NKI kernels for Ergo FP32 RMSNorm + ErgoResidualGate (kernels/norm_gate.py). Off by default until device-verified.
+_FUSED_NORM_GATE = os.environ.get("VLLM_NEURON_ERGO_FUSED_NORM_GATE", "0") == "1"
+
+
+def _use_fused_norm_gate(x: torch.Tensor) -> bool:
+    if not _FUSED_NORM_GATE or x.dim() != 2 or x.shape[1] < 128:
+        return False
+    from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+    return can_run_kernel(x)
 
 
 def warn_block_verify_with_flat() -> bool:
@@ -319,6 +329,66 @@ class ErgoDecoderLayer(nn.Module):
 
     def forward(self, hidden_states, positions, position_embeddings, attn_metadata, is_decode, token_mask=None):
         residual = hidden_states
+        if _use_fused_norm_gate(hidden_states):
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+            from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+            from .kernels.norm_gate import (
+                ergo_post_norm_gate_kernel,
+                ergo_post_norm_gate_pre_norm_kernel,
+                ergo_rmsnorm_kernel,
+            )
+
+            lnc = get_logical_nc_config()
+            x = wrap_nki(ergo_rmsnorm_kernel)[lnc](
+                hidden_states,
+                self.input_layernorm.weight.unsqueeze(0),
+                self.input_layernorm.eps,
+                self.dtype == torch.bfloat16,
+            )
+            if self.dtype != torch.bfloat16:
+                x = x.to(self.dtype)
+            x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
+            if self.attn_only:
+                return wrap_nki(ergo_post_norm_gate_kernel)[lnc](
+                    x,
+                    residual,
+                    self.post_attention_layernorm.weight.unsqueeze(0),
+                    self.attention_residual_gate.branch.unsqueeze(0),
+                    self.attention_residual_gate.residual.unsqueeze(0),
+                    self.post_attention_layernorm.eps,
+                )
+            if self.dtype == torch.bfloat16:
+                hidden_states, x = wrap_nki(ergo_post_norm_gate_pre_norm_kernel)[lnc](
+                    x,
+                    residual,
+                    self.post_attention_layernorm.weight.unsqueeze(0),
+                    self.attention_residual_gate.branch.unsqueeze(0),
+                    self.attention_residual_gate.residual.unsqueeze(0),
+                    self.pre_feedforward_layernorm.weight.unsqueeze(0),
+                    self.post_attention_layernorm.eps,
+                )
+            else:
+                hidden_states = wrap_nki(ergo_post_norm_gate_kernel)[lnc](
+                    x,
+                    residual,
+                    self.post_attention_layernorm.weight.unsqueeze(0),
+                    self.attention_residual_gate.branch.unsqueeze(0),
+                    self.attention_residual_gate.residual.unsqueeze(0),
+                    self.post_attention_layernorm.eps,
+                )
+                x = self.pre_feedforward_layernorm(hidden_states).to(self.dtype)
+            residual = hidden_states
+            x = self._ffn(x, is_decode, token_mask)
+            return wrap_nki(ergo_post_norm_gate_kernel)[lnc](
+                x,
+                residual,
+                self.post_feedforward_layernorm.weight.unsqueeze(0),
+                self.feedforward_residual_gate.branch.unsqueeze(0),
+                self.feedforward_residual_gate.residual.unsqueeze(0),
+                self.post_feedforward_layernorm.eps,
+            )
+
         x = self.input_layernorm(hidden_states).to(self.dtype)
         x = self.self_attn(x, positions, position_embeddings, attn_metadata, is_decode)
         x = self.post_attention_layernorm(x)
