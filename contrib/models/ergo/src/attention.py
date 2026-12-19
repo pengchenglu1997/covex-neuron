@@ -83,6 +83,7 @@ _FP8_DECODE_CLAMP_NARROW = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_CLAMP_NAR
 # _WRITE_INDEX_KEY; the other layers reuse them. The written bytes do not change.
 _FP8_DECODE_HOIST_INDEX = os.environ.get("VLLM_NEURON_ERGO_FP8_DECODE_HOIST_INDEX", "0") == "1"
 _WRITE_INDEX_KEY = "_ergo_decode_write_index"  # per-step, per-KV-cache-group cache inside md
+_SLOT_INDEX_KEY = "_ergo_slot_write_index"  # per-step slot indices for non-FP8 / prefill / verify KV writes
 # Off by default, and not to be turned on before a device microbench (tools/fp8_write_bench.py):
 # it writes one byte per K element at a stride of 2, which may lower to more or smaller DMA
 # descriptors than the contiguous [n, D, 2] scatter it replaces. With this on, the decode K
@@ -418,21 +419,48 @@ class ErgoAttention(nn.Module):
             )
         return bundle
 
+    def _hoisted_slot_index(self, md, slot_mapping, block_size: int):
+        """Cached ``(index, blocks, pos)`` for non-FP8 / prefill / verify KV writes, shared across layers of a group."""
+        view = getattr(self, "_kv_view", None)
+        num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]
+        nkh = self.num_kv_heads_per_rank
+        shared = md.get(_SLOT_INDEX_KEY)
+        if shared is None:
+            shared = md[_SLOT_INDEX_KEY] = {}
+        key = ("slot", num_blocks, block_size, nkh)
+        held = shared.get(key)
+        if held is None or held[0] is not slot_mapping:
+            blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
+            heads = torch.arange(nkh, dtype=torch.long, device=slot_mapping.device).repeat_interleave(
+                slot_mapping.shape[0]
+            )
+            index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
+            slot_i32 = torch.where(blocks > 0, blocks.to(torch.int32) * block_size + pos.to(torch.int32), -1)
+            verify_slots = (
+                torch.where((pos & 1) == 0, slot_i32, -1),
+                torch.where((pos & 1) == 1, slot_i32, -1),
+            )
+            held = shared[key] = (slot_mapping, index, blocks, pos, slot_i32, verify_slots)
+        return held
+
     def _decode_write(self, k_rows, v_rows, md, slot_mapping, block_size: int, S: int, fp8_kv: bool):
         """The cache write of a decode step (one token per request when S == 1)."""
         if _DIAG_SKIP_KV_WRITE and getattr(self, "sliding_window", None) is None:
             return  # timing experiment: no K or V write on a global layer (output is wrong)
         write_index = None
+        slot_cache = None
         if _FP8_DECODE_HOIST_INDEX and fp8_kv:
             write_index = self._hoisted_write_index(md, slot_mapping, block_size)
+        elif not fp8_kv and md is not None:
+            slot_cache = self._hoisted_slot_index(md, slot_mapping, block_size)
         self._write_kv(
             k_rows, v_rows, slot_mapping, block_size, prescaled=fp8_kv, one_row_per_slot=(S == 1),
-            write_index=write_index,
+            write_index=write_index, slot_cache=slot_cache,
         )
 
     def _write_kv(
         self, k, v, slot_mapping, block_size: int, prescaled: bool = False, one_row_per_slot: bool = False,
-        write_index=None, verify_rows: bool = False,
+        write_index=None, verify_rows: bool = False, slot_cache=None,
     ):
         """Write rows in head-major (head, token) order into the paged cache.
 
@@ -459,15 +487,20 @@ class ErgoAttention(nn.Module):
             v_flat = v.reshape(-1, D).float().clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX)
         else:
             k_flat, v_flat = k.reshape(-1, D), v.reshape(-1, D)
+        blocks_1h = pos_1h = k_slot_i32 = k_verify_slots = None
         if write_index is not None:
             index = write_index["index"]
+            if nkh == 1:
+                blocks_1h, pos_1h = write_index["blocks"], write_index["positions"]
+        elif slot_cache is not None:
+            _, index, blocks_1h, pos_1h, k_slot_i32, k_verify_slots = slot_cache
         else:
             num_blocks = (self._k_store if view is not None else self.k_cache).shape[0]
-            blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
+            blocks_1h, pos_1h = paged_slot_indices(slot_mapping, block_size, num_blocks)
             heads = torch.arange(nkh, dtype=torch.long, device=k.device).repeat_interleave(
                 slot_mapping.shape[0]
             )
-            index = (blocks.repeat(nkh), heads, pos.repeat(nkh))
+            index = (blocks_1h.repeat(nkh), heads, pos_1h.repeat(nkh))
         if view is not None:
             self._write_kv_carrier(k_flat, v_flat, index, one_row_per_slot, write_index)
             return
@@ -477,7 +510,10 @@ class ErgoAttention(nn.Module):
             # The one-pass write only gathers, selects and scatters, so it works on FP8
             # elements as on bytes.
             if (one_row_per_slot or verify_rows) and self._k_write_by_kernel(k_flat, nkh):
-                self._write_packed_k_kernel(k_flat, slot_mapping, block_size, per_lane=verify_rows)
+                self._write_packed_k_kernel(
+                    k_flat, slot_mapping, block_size, per_lane=verify_rows,
+                    blocks=blocks_1h, pos=pos_1h, slot_i32=k_slot_i32, verify_slots=k_verify_slots,
+                )
             elif one_row_per_slot and _FP8_DECODE_ONE_PASS and _FP8_DECODE_LANE_SCATTER:
                 _write_packed_k_bytes_lane_scatter(
                     self.k_cache, k_flat.to(self.k_cache.dtype), *index, pre=write_index
@@ -510,7 +546,10 @@ class ErgoAttention(nn.Module):
             and can_run_kernel(k_flat)
         )
 
-    def _write_packed_k_kernel(self, k_flat, slot_mapping, block_size: int, per_lane: bool = False):
+    def _write_packed_k_kernel(
+        self, k_flat, slot_mapping, block_size: int, per_lane: bool = False,
+        blocks=None, pos=None, slot_i32=None, verify_slots=None,
+    ):
         """Write the K rows into their lanes of the packed pool, in place, through the kernel.
 
         One call takes rows of distinct slots: each row gathers its slot, replaces one lane and scatters the slot back, and
@@ -523,11 +562,16 @@ class ErgoAttention(nn.Module):
         from .kernels.kv_write import kv_write_packed_k_kernel
 
         pool = self.k_cache
-        num_blocks = pool.shape[0]
-        blocks, pos = paged_slot_indices(slot_mapping, block_size, num_blocks)
-        slot = torch.where(blocks > 0, blocks.to(torch.int32) * block_size + pos.to(torch.int32), -1)
+        if per_lane and verify_slots is not None:
+            calls = verify_slots
+        elif not per_lane and slot_i32 is not None:
+            calls = (slot_i32,)
+        else:
+            if blocks is None or pos is None:
+                blocks, pos = paged_slot_indices(slot_mapping, block_size, pool.shape[0])
+            slot = torch.where(blocks > 0, blocks.to(torch.int32) * block_size + pos.to(torch.int32), -1)
+            calls = [torch.where((pos & 1) == lane, slot, -1) for lane in (0, 1)] if per_lane else [slot]
         rows = k_flat.to(pool.dtype).view(torch.uint8)
-        calls = [torch.where((pos & 1) == lane, slot, -1) for lane in (0, 1)] if per_lane else [slot]
         for part in calls:
             wrap_nki(kv_write_packed_k_kernel)[get_logical_nc_config()](
                 K=pool, k_new=rows, slot=part.reshape(-1, 1).to(torch.int32)
@@ -609,7 +653,8 @@ class ErgoAttention(nn.Module):
         k = k.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
         v = v.view(tokens, self.num_kv_heads_per_rank, self.head_dim).transpose(0, 1)
 
-        self._write_kv(k, v, md["slot_mapping"], md["block_size"])
+        slot_cache = self._hoisted_slot_index(md, md["slot_mapping"], md["block_size"])
+        self._write_kv(k, v, md["slot_mapping"], md["block_size"], slot_cache=slot_cache)
 
         kv_segment_size = md.get("kv_segment_size")
         if self.dcp_size > 1:

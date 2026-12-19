@@ -787,6 +787,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         missing = [k for k in missing if "k_cache" not in k and "v_cache" not in k]
         if missing:
             logger.warning("[ergo] params without checkpoint data: %s", missing[:20])
+        for layer in self.model.layers:
+            if hasattr(layer.mlp, "materialize_cte_scales"):
+                layer.mlp.materialize_cte_scales()
         logger.info("[ergo] loaded %d tensors on rank %d", len(state), self.rank)
 
     def load_weights_lite(self, checkpoint_path: str, device: torch.device, cache_dir: str | None) -> None:
@@ -795,6 +798,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3):
         # the CPU they meet meta K/V rows in _write_kv ("Tensor device mismatch"). Build them on meta there.
         from vllm_neuron import envs as _neuron_envs
         self._load_kv_cache_scales(torch.device("meta") if _neuron_envs.VLLM_NEURON_CPU_COMPILE else device)
+        for layer in self.model.layers:
+            if hasattr(layer.mlp, "materialize_cte_scales"):
+                layer.mlp.materialize_cte_scales()
 
     def _load_kv_cache_scales(self, device):
         from vllm.config import get_current_vllm_config

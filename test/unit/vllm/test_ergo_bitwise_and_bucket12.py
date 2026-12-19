@@ -131,3 +131,41 @@ def test_local_dense_routing_bit_exact_with_scatter_and_slice(T):
         assert got.dtype == want.dtype == torch.float32
         assert torch.equal(got, want)
 
+
+def test_hoisted_slot_index_called_once_per_group_on_bf16_and_prefill(monkeypatch):
+    import torch.nn as nn
+    import contrib.models.ergo.src.attention as A
+
+    nb, h, bs, d = 16, 1, 32, 128
+
+    def _bf16_layer():
+        a = A.ErgoAttention.__new__(A.ErgoAttention)
+        nn.Module.__init__(a)
+        a.num_kv_heads_per_rank, a.head_dim = h, d
+        a.sliding_window = 1024
+        a._kv_view = None
+        a.fp8_packed = False
+        a.k_cache = torch.zeros(nb, h, bs, d, dtype=torch.bfloat16)
+        a.v_cache = torch.zeros(nb, h, bs, d, dtype=torch.bfloat16)
+        return a
+
+    calls = []
+    orig = A.paged_slot_indices
+    monkeypatch.setattr(A, "paged_slot_indices", lambda *args: calls.append(args) or orig(*args))
+
+    layers = [_bf16_layer() for _ in range(8)]
+    slots = torch.tensor([1 * bs + 3, 2 * bs + 7, -1, 5 * bs + 31], dtype=torch.int64)
+    md = {"slot_mapping": slots, "block_size": bs}
+    k = torch.randn(1, 4, d, dtype=torch.bfloat16)
+    v = torch.randn(1, 4, d, dtype=torch.bfloat16)
+
+    for layer in layers:
+        layer._decode_write(k, v, md, slots, bs, 1, fp8_kv=False)
+    assert len(calls) == 1, f"expected 1 paged_slot_indices call across 8 sliding layers, got {len(calls)}"
+
+    ref = _bf16_layer()
+    ref._write_kv(k, v, slots, bs, prescaled=False, one_row_per_slot=True)
+    for layer in layers:
+        assert torch.equal(layer.k_cache, ref.k_cache)
+        assert torch.equal(layer.v_cache, ref.v_cache)
+

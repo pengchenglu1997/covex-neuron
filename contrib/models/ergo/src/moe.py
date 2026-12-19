@@ -220,6 +220,9 @@ class ErgoMoE(nn.Module):
         self.down_weight = nn.Parameter(torch.empty(El, I, H, dtype=fp8))
         self.down_scale = nn.Parameter(torch.empty(El, H, dtype=torch.float32))
         self.expert_norm = nn.Parameter(torch.ones(El, H, dtype=torch.float32))
+        # Pre-packed [El, 2, I] scale for prefill CTE kernel (slot 0 = 0, slot 1 = up_scale);
+        # populated after weight load so prefill avoids 63x runtime 196 KB concatenates.
+        self.register_buffer("up_scale_cte", None, persistent=False)
         set_weight_loader(self.up_weight, _expert_fp8_loader(El, self.load_stats, fmt))
         set_weight_loader(self.down_weight, _expert_fp8_loader(El, self.load_stats, fmt))
         set_weight_loader(self.up_scale, _expert_scale_loader(El, fmt))
@@ -249,6 +252,10 @@ class ErgoMoE(nn.Module):
             f"{p}.shared_down": f"{f}.shared_down_proj",
             f"{p}.shared_norm_weight": f"{f}.shared_expert_output_norm.scale",
         }
+
+    def materialize_cte_scales(self) -> None:
+        """Build the pre-packed ``[El, 2, I]`` scale buffer for prefill CTE once after weight load."""
+        self.up_scale_cte = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1).contiguous()
 
     def shared_norm(self, x: torch.Tensor) -> torch.Tensor:
         x = x.float()
@@ -342,7 +349,11 @@ class ErgoMoE(nn.Module):
         )
         cond = torch.cat([cond, cond.new_zeros(2)])
         # The kernel reads the gate/up scale as [E, 2, I]; Ergo has no gate.
-        up_s = torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1)
+        up_s = (
+            self.up_scale_cte
+            if self.up_scale_cte is not None
+            else torch.stack([torch.zeros_like(self.up_scale), self.up_scale], dim=1)
+        )
         out = wrap_nki(ergo_moe_cte_kernel)[2](
             hidden_states=x,
             expert_affinities_masked=aff.to(x.dtype),
