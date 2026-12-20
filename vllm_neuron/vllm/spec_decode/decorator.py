@@ -124,11 +124,27 @@ def async_speculative_decoding(cls: type) -> type:
                 gathered_drafts = new_ids[draft_pos].to(
                     spec_decode_metadata.draft_token_ids.dtype
                 )
-                spec_decode_metadata.draft_token_ids = torch.where(
+                new_draft_ids = torch.where(
                     use_async_draft_source,
                     gathered_drafts,
                     spec_decode_metadata.draft_token_ids,
                 )
+                # Construct a fresh metadata instance instead of mutating the caller's
+                # dataclass in place, so torch.compile does not emit an extra side-effect
+                # graph output for the mutated attribute.
+                new_md = type(spec_decode_metadata)(
+                    draft_token_ids=new_draft_ids,
+                    num_draft_tokens=spec_decode_metadata.num_draft_tokens,
+                    cu_num_draft_tokens=spec_decode_metadata.cu_num_draft_tokens,
+                    cu_num_sampled_tokens=spec_decode_metadata.cu_num_sampled_tokens,
+                    target_logits_indices=spec_decode_metadata.target_logits_indices,
+                    bonus_logits_indices=spec_decode_metadata.bonus_logits_indices,
+                    logits_indices=spec_decode_metadata.logits_indices,
+                )
+                max_spec_len = getattr(spec_decode_metadata, "max_spec_len", None)
+                if max_spec_len is not None:
+                    new_md.max_spec_len = max_spec_len
+                spec_decode_metadata = new_md
 
         # Prologue: on-device num_computed_tokens correction. Only runs
         # when the runner injected the prev-step kwargs (async decode
