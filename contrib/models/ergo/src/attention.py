@@ -892,8 +892,10 @@ class ErgoAttention(nn.Module):
         )
         q, kv = self.q_size, self.kv_size
         x = hidden_states.to(self.dtype)
-        k = x @ self.qkv_proj_weight[:, q : q + kv]
-        v = x @ self.qkv_proj_weight[:, q + kv :]
+        # Single fused KV projection avoids two separate strided column-slice matmuls
+        # (and their GpSimd overhead) on every verify layer.
+        kv_out = x @ self.qkv_proj_weight[:, q:]
+        k, v = kv_out.split(kv, dim=-1)
         k32 = k.float()
         k32 = k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + self.eps)
         k32 = k32 * self.k_norm_weight.float().view(-1)

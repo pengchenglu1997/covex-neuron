@@ -375,10 +375,12 @@ class ErgoMoE(nn.Module):
         weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
         return torch.cat([weights, ids.to(torch.float32)], dim=-1)
 
-    def forward(self, x: torch.Tensor, token_mask=None, routing=None) -> tuple[torch.Tensor, torch.Tensor]:
-        """x: bf16 ``[T, H]``, every token; token_mask: bool ``[T]``, False for
-        bucket padding; routing: ``route_rows`` of every row, gathered (None routes here).
-        Returns partial sums (fp32 routed, bf16 shared)."""
+    def forward_shared(self, x: torch.Tensor) -> torch.Tensor:
+        """Shared expert partial sum: bf16 ``[T, H]``."""
+        return relu2(x @ self.shared_up) @ self.shared_down
+
+    def forward_routed(self, x: torch.Tensor, token_mask=None, routing=None) -> torch.Tensor:
+        """Routed experts partial sum: fp32 ``[T, H]``."""
         if routing is None:
             weights, ids = route(x, self.router_weight, self.router_bias, self.top_k, self.scale)
         else:
@@ -392,18 +394,23 @@ class ErgoMoE(nn.Module):
 
         path = moe_path(x.shape[0], _REFERENCE)
         if path == "compacted":
-            routed = self._routed_compacted(x, comb)
-        elif path == "tkg_rows":
-            routed = self._routed_tkg_rows(x, comb)
-        elif path == "blocksparse":
-            routed = self._routed_blocksparse(x, comb)
-        elif path == "tkg":
-            routed = self._routed_tkg(x, comb)
-        elif path == "tkg_chunks":
-            routed = self._routed_tkg_chunks(x, comb)
-        else:
-            routed = self._routed_reference(x, comb)
-        shared = relu2(x @ self.shared_up) @ self.shared_down
+            return self._routed_compacted(x, comb)
+        if path == "tkg_rows":
+            return self._routed_tkg_rows(x, comb)
+        if path == "blocksparse":
+            return self._routed_blocksparse(x, comb)
+        if path == "tkg":
+            return self._routed_tkg(x, comb)
+        if path == "tkg_chunks":
+            return self._routed_tkg_chunks(x, comb)
+        return self._routed_reference(x, comb)
+
+    def forward(self, x: torch.Tensor, token_mask=None, routing=None) -> tuple[torch.Tensor, torch.Tensor]:
+        """x: bf16 ``[T, H]``, every token; token_mask: bool ``[T]``, False for
+        bucket padding; routing: ``route_rows`` of every row, gathered (None routes here).
+        Returns partial sums (fp32 routed, bf16 shared)."""
+        shared = ErgoMoE.forward_shared(self, x)
+        routed = ErgoMoE.forward_routed(self, x, token_mask, routing)
         return routed, shared
 
     def _routed_tkg_chunks(self, x: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:

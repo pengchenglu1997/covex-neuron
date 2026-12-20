@@ -422,6 +422,23 @@ class DSparkQwen3Model(DFlashQwen3Model):
             self._ring_kernel_refused = True
         return ok
 
+    def _gather_ring_pos(self, slots: torch.Tensor) -> torch.Tensor:
+        """Select ``self.ring_pos[slots]`` without triggering indirect-DMA storms on small split rings.
+
+        With split rings (``GROUP_RING=1``), ``self.ring_pos`` has shape ``[num_local_slots + 1, R]``
+        (e.g. ``[4, 32768]`` int32 = 512 KiB). ``index_select`` lowers to thousands of 8-byte GpSimd
+        ``DMA_INDIRECT`` ops on Trn2 (~9.76 ms/step). Cascaded ``torch.where`` over the <= 8 rows keeps
+        every read contiguous and bit-exact in int32.
+        """
+        n_rows, R = self.ring_pos.shape
+        if n_rows <= 8:
+            B = slots.shape[0]
+            rp = self.ring_pos[0].unsqueeze(0).expand(B, R)
+            for r in range(1, n_rows):
+                rp = torch.where((slots == r).unsqueeze(1), self.ring_pos[r].unsqueeze(0), rp)
+            return rp
+        return self.ring_pos.index_select(0, slots)
+
     def _ring_attention_nki(self, i, attn, q, ring_slots, positions, state):
         """Kernel form of the ring read: ``q`` is ``[B * N, nh, hd]`` (roped, normed), returns ``[B, N, nkv, g, hd]``.
 
@@ -435,7 +452,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
         R = self.ring_len
         if state.get("mask") is None:
             slots = ring_slots.long()
-            rp = self.ring_pos.index_select(0, slots)  # [B, R]
+            rp = self._gather_ring_pos(slots)  # [B, R]
             qpos = positions.view(B, N, 1).to(torch.int32)
             visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
             state["mask"] = build_ring_mask(visible, R)
@@ -494,7 +511,7 @@ class DSparkQwen3Model(DFlashQwen3Model):
         else:
             K = self.k_ring[i].index_select(0, ring_slots.long())  # [B, R, nkv, hd]
             V = self.v_ring[i].index_select(0, ring_slots.long())
-            rp = self.ring_pos.index_select(0, ring_slots.long())  # [B, R]
+            rp = self._gather_ring_pos(ring_slots.long())  # [B, R]
             qpos = positions.view(B, N, 1).to(torch.int32)
             visible = (rp[:, None, :] <= qpos) & (rp[:, None, :] > qpos - self.window)
 

@@ -305,17 +305,30 @@ class ErgoDecoderLayer(nn.Module):
                 else:
                     out = _reduce.all_reduce(self.tp_group, out, is_decode)
             return out.float()
-        # MoE: routed partial (EP) and shared partial (TP) reduced in one collective
-        routed, shared = self.mlp(x, token_mask) if routing is None else self.mlp(x, token_mask, routing)
+        # MoE: routed partial (EP) and shared partial (TP).
         # The kernels return the routed partial in FP32: with FP32 accumulation on it enters the
         # collective unrounded (no BF16 downcast in between); off keeps the old BF16 tensor.
         dt = torch.float32 if _reduce.fp32_reduce(is_decode) else self.dtype
-        if sp and _PREFILL_SPLIT_REDUCE:
-            routed, shared = (
-                _reduce.reduce_scatter(self.tp_group, part.to(dt), is_decode, dim=0).float()
-                for part in (routed, shared)
-            )
+        # Split & overlap shared collective before routed MoE when:
+        #   - decode (world_size > 1): keeping each ALLREDUCE at 1x hidden (1.05 MB at T=32) stays on
+        #     the Mesh collective (~0.06 ms) instead of crossing into RDH (~0.22 ms at 2.10 MB), and
+        #     launching shared first overlaps its collective with moe_tkg;
+        #   - prefill with VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE=1: launching the TP-balanced shared
+        #     reduce_scatter before bwmm_shard_on_I overlaps it with routed MoE compute (~0.37 ms/layer).
+        split_overlap = self.world_size > 1 and (is_decode or (sp and _PREFILL_SPLIT_REDUCE))
+        if split_overlap:
+            reduce_fn = _reduce.reduce_scatter if sp else _reduce.all_reduce
+            if "forward" in self.mlp.__dict__ or not hasattr(self.mlp, "forward_shared"):
+                routed, shared = self.mlp(x, token_mask) if routing is None else self.mlp(x, token_mask, routing)
+                shared = reduce_fn(self.tp_group, shared.to(dt), is_decode, **({"dim": 0} if sp else {})).float()
+                routed = reduce_fn(self.tp_group, routed.to(dt), is_decode, **({"dim": 0} if sp else {})).float()
+            else:
+                shared = self.mlp.forward_shared(x).to(dt)
+                shared = reduce_fn(self.tp_group, shared, is_decode, **({"dim": 0} if sp else {})).float()
+                routed = self.mlp.forward_routed(x, token_mask, routing).to(dt)
+                routed = reduce_fn(self.tp_group, routed, is_decode, **({"dim": 0} if sp else {})).float()
             return routed + self.mlp.shared_norm(shared)
+        routed, shared = self.mlp(x, token_mask) if routing is None else self.mlp(x, token_mask, routing)
         both = torch.cat([routed.to(dt), shared.to(dt)], dim=-1)
         if self.world_size > 1:
             if sp:

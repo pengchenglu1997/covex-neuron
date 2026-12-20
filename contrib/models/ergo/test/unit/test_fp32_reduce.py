@@ -228,22 +228,32 @@ def test_ffn_collective_dtype(monkeypatch, dense, mode, is_decode, expect):
     x = torch.randn(8, HID).to(BF16)
     out = lyr._ffn(x, is_decode)
     op = "all_reduce" if is_decode else "reduce_scatter"
-    width = HID if dense else 2 * HID  # the MoE sends routed and shared in one tensor
-    assert lyr.tp_group.seen == [(op, expect)]
+    # Decode MoE sends shared then routed in two 1x-hidden Mesh collectives (overlapped);
+    # dense layer-0 sends 1x-hidden; prefill MoE (with _PREFILL_SPLIT_REDUCE=False) sends joined 2x-hidden.
+    split_decode_moe = is_decode and not dense
+    n_ops = 2 if split_decode_moe else 1
+    width = HID if (dense or split_decode_moe) else 2 * HID
+    assert lyr.tp_group.seen == [(op, expect)] * n_ops
     assert out.dtype == F32 and out.shape[-1] == HID
     rows = 8 if is_decode else 16  # prefill gathers the token shards of the 2 simulated ranks
-    assert lyr.tp_group.shapes == [(rows, width)]
+    assert lyr.tp_group.shapes == [(rows, width)] * n_ops
 
 
 class _RecTP(_TP):
-    """Keeps the tensor each collective receives."""
+    """Keeps every tensor each collective receives."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent_list = []
 
     def all_reduce(self, x):
         self.sent = x.clone()
+        self.sent_list.append(self.sent)
         return super().all_reduce(x)
 
     def reduce_scatter(self, x, dim=0):
         self.sent = x.clone()
+        self.sent_list.append(self.sent)
         return super().reduce_scatter(x, dim)
 
 
@@ -262,7 +272,11 @@ def test_routed_partial_enters_the_collective_unrounded(monkeypatch, mode, is_de
     out = lyr._ffn(torch.randn(8, HID).to(BF16), is_decode)
 
     fp32 = mode == "all" or (mode == "prefill" and not is_decode)
-    sent_routed, sent_shared = lyr.tp_group.sent.chunk(2, dim=-1)
+    if is_decode:
+        assert len(lyr.tp_group.sent_list) == 2
+        sent_shared, sent_routed = lyr.tp_group.sent_list
+    else:
+        sent_routed, sent_shared = lyr.tp_group.sent.chunk(2, dim=-1)
     want = routed if fp32 else routed.to(BF16)
     assert sent_routed.dtype == want.dtype and torch.equal(sent_routed, want)
     assert torch.equal(sent_shared.float(), shared.float())
@@ -369,8 +383,9 @@ def test_dynamo_fullgraph_trace_has_fp32_collective(monkeypatch, op):
 @pytest.mark.parametrize("is_decode", [True, False], ids=["decode", "prefill"])
 @pytest.mark.parametrize("mode", ["all", "prefill", "off"])
 def test_two_collectives_give_the_joined_result(monkeypatch, mode, is_decode):
-    """VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE: prefill sends the two partials one after the other, in the same dtype,
-    and the layer output does not change. Decode keeps the joined tensor."""
+    """Split collectives (always on for decode to stay on Mesh <=1.05 MB and overlap shared with
+    routed; controlled by VLLM_NEURON_ERGO_PREFILL_SPLIT_REDUCE in prefill) produce the exact
+    same result as a joined collective, in the same dtype."""
     import ergo_neuron.model as M
 
     _set_mode(monkeypatch, mode)
@@ -387,13 +402,18 @@ def test_two_collectives_give_the_joined_result(monkeypatch, mode, is_decode):
         groups.append(lyr.tp_group)
     assert torch.equal(outs[0], outs[1]) and outs[1].dtype == F32
     joined, split = groups
-    assert joined.shapes == [(rows, 2 * HID)]
-    assert split.shapes == (joined.shapes if is_decode else [(rows, HID)] * 2)
+    if is_decode:
+        assert joined.shapes == [(rows, HID)] * 2
+        assert split.shapes == [(rows, HID)] * 2
+    else:
+        assert joined.shapes == [(rows, 2 * HID)]
+        assert split.shapes == [(rows, HID)] * 2
     assert {t for _, t in split.seen} == {t for _, t in joined.seen}
 
 
 def test_dynamo_fullgraph_trace_of_the_layer_ffn(monkeypatch):
-    """The MoE _ffn of a layer traces as one graph with exactly one FP32 collective."""
+    """The MoE _ffn traces as one graph: decode emits two overlapped FP32 collectives (shared then
+    routed, each 1x hidden), prefill with _PREFILL_SPLIT_REDUCE=False emits one joined collective."""
     _set_mode(monkeypatch, "all")
     lyr = _layer(dense=False)
     lyr.tp_group = _OpGroup()
@@ -403,8 +423,13 @@ def test_dynamo_fullgraph_trace_of_the_layer_ffn(monkeypatch):
         torch._dynamo.reset()
         out, gm = _trace(lambda t, d=is_decode: lyr._ffn(t, d), x)
         nodes = _collective_nodes(gm)
-        assert len(nodes) == 1 and nodes[0].args[0].meta["example_value"].dtype == F32
-        assert nodes[0].args[0].meta["example_value"].shape[-1] == 2 * HID
+        if is_decode:
+            assert len(nodes) == 2
+            assert all(n.args[0].meta["example_value"].dtype == F32 for n in nodes)
+            assert all(n.args[0].meta["example_value"].shape[-1] == HID for n in nodes)
+        else:
+            assert len(nodes) == 1 and nodes[0].args[0].meta["example_value"].dtype == F32
+            assert nodes[0].args[0].meta["example_value"].shape[-1] == 2 * HID
         assert out.dtype == F32
 
 
