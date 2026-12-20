@@ -395,3 +395,45 @@ def test_b2_b3_async_dcp_dspark_offload_validation(monkeypatch):
     )
     with pytest.raises(ValueError, match="only supports DSpark"):
         NeuronPlatform._validate_dcp_offloading_config(vcfg_eagle_async, kv_cfg)
+
+
+def test_prefill_transition_draft_cache_materializes_cpu():
+    """Prefill draft outputs cached on CPU release draft NEFF inputs without breaking mixed retrieval."""
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
+    r = NeuronModelRunner.__new__(NeuronModelRunner)
+    r.use_async_scheduling = True
+    r.is_eagle3_spec = False
+    r.is_dflash_spec = True
+    r.device = torch.device("cpu")
+    r.requests = {"r1": object(), "r2": object()}
+    r._async_spec_transition_full_draft_cache = {}
+
+    # Prefill step provides materialized CPU copy; uint32 bits are reinterpreted as int32.
+    r._draft_token_ids = torch.tensor([[99, 99, 99, 99]], dtype=torch.int32)
+    r._prefill_draft_tokens_cpu = torch.tensor([[10, 11, 12, 13]], dtype=torch.uint32)
+    r._cache_async_spec_transition_drafts(["r1"])
+    assert r._prefill_draft_tokens_cpu is None
+    assert r._async_spec_transition_full_draft_cache["r1"].device.type == "cpu"
+    assert r._async_spec_transition_full_draft_cache["r1"].dtype == torch.int32
+    assert r._async_spec_transition_full_draft_cache["r1"].tolist() == [10, 11, 12, 13]
+
+    # Decode step leaves _prefill_draft_tokens_cpu=None and caches _draft_token_ids directly.
+    r._draft_token_ids = torch.tensor([[20, 21, 22, 23]], dtype=torch.int32)
+    r._cache_async_spec_transition_drafts(["r2"])
+    assert r._async_spec_transition_full_draft_cache["r2"].tolist() == [20, 21, 22, 23]
+
+    full_flat, drafts_flat = r._get_cached_transition_draft_pieces(["r1", "r2"], [3, 2])
+    assert full_flat.tolist() == [10, 11, 12, 13, 20, 21, 22]
+    assert drafts_flat.tolist() == [11, 12, 13, 21, 22]
+
+    full_flat0, drafts_flat0 = r._get_cached_transition_draft_pieces(["r1"], [0])
+    assert full_flat0.tolist() == [10]
+    assert drafts_flat0.numel() == 0
+
+    assert not NeuronModelRunner._is_decode_shaped(
+        {"l0": {"max_query_len": 1024, "decode_token_threshold": 8}}
+    )
+    assert NeuronModelRunner._is_decode_shaped(
+        {"l0": {"max_query_len": 8, "decode_token_threshold": 8}}
+    )
