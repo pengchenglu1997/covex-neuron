@@ -134,20 +134,24 @@ def async_speculative_decoding(cls: type) -> type:
                 # the caller's dataclass in place (which would emit an extra
                 # side-effect graph output) and avoid type(spec_decode_metadata)(...)
                 # (which emits an unserializable local CLASS_MATCH guard under
-                # torch._dynamo.config.caching_precompile=True).
-                new_md = SpecDecodeMetadata(
+                # torch._dynamo.config.caching_precompile=True). Pass
+                # ``[max_spec_len]`` for ``num_draft_tokens`` so ``__post_init__``
+                # preserves ``max_spec_len`` without guarding on every element of
+                # the caller's per-step Python list (which varies across rows steps).
+                max_spec_len = getattr(spec_decode_metadata, "max_spec_len", None)
+                spec_decode_metadata = SpecDecodeMetadata(
                     draft_token_ids=new_draft_ids,
-                    num_draft_tokens=spec_decode_metadata.num_draft_tokens,
+                    num_draft_tokens=(
+                        [max_spec_len]
+                        if max_spec_len is not None
+                        else spec_decode_metadata.num_draft_tokens
+                    ),
                     cu_num_draft_tokens=spec_decode_metadata.cu_num_draft_tokens,
                     cu_num_sampled_tokens=spec_decode_metadata.cu_num_sampled_tokens,
                     target_logits_indices=spec_decode_metadata.target_logits_indices,
                     bonus_logits_indices=spec_decode_metadata.bonus_logits_indices,
                     logits_indices=spec_decode_metadata.logits_indices,
                 )
-                max_spec_len = getattr(spec_decode_metadata, "max_spec_len", None)
-                if max_spec_len is not None:
-                    new_md.max_spec_len = max_spec_len
-                spec_decode_metadata = new_md
 
         # Prologue: on-device num_computed_tokens correction. Only runs
         # when the runner injected the prev-step kwargs (async decode
