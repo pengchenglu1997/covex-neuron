@@ -242,6 +242,21 @@ class RowLayout:
     target: np.ndarray
     live_rows: int
 
+    def draft_source_indices(self, k: int) -> np.ndarray:
+        """Flat gather indices ``[graph_rows]`` int64 into a ``[padded_reqs, 1 + k]`` draft tensor.
+
+        Row ``j`` (``0 <= j <= num_draft[i]``) of request slot ``i`` reads ``i * (1 + k) + j``
+        (column 0 = anchor/bonus token, columns 1.. = drafts). Trailing padding rows read 0.
+        """
+        stride = 1 + int(k)
+        src = np.zeros(self.graph_rows, dtype=np.int64)
+        pos = 0
+        for i in range(self.padded_reqs):
+            cnt = int(self.num_draft[i]) + 1
+            src[pos : pos + cnt] = i * stride + np.arange(cnt, dtype=np.int64)
+            pos += cnt
+        return src
+
 
 def build_layout(drafts: Sequence[int], padded_reqs: int, graph_rows: int) -> RowLayout:
     """Index arrays of a step whose live requests hold ``drafts[i]`` drafts each, on a graph of ``graph_rows``.
@@ -309,8 +324,6 @@ def validate_config(vllm_config) -> bool:
         raise ValueError(f"{ENV} replaces VLLM_NEURON_DSPARK_K_TABLE: unset one of them")
     if getattr(spec, "rejection_sample_method", "standard") == "synthetic":
         raise ValueError(f"{ENV} does not combine with rejection_sample_method='synthetic'")
-    if getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False):
-        raise ValueError(f"{ENV} needs synchronous scheduling: add --no-async-scheduling")
     if getattr(getattr(vllm_config, "parallel_config", None), "data_parallel_size", 1) > 1:
         raise ValueError(f"{ENV} does not combine with data parallelism (an idle rank would run another graph)")
     if vars(vllm_config).get("use_v2_model_runner") is True:

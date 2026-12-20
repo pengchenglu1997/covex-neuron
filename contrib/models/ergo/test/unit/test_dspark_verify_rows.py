@@ -360,7 +360,7 @@ def _dcp_server_config(method, async_scheduling, dcp=8):
 @pytest.mark.parametrize(
     "method,dcp,before,after",
     [
-        ("dspark", 8, True, False),  # the async draft correction does not know DCP
+        ("dspark", 8, True, True),  # async draft correction now handles DCP for DSpark row-verify models
         ("dspark", 8, False, False),
         (None, 8, True, True),  # plain DCP decode keeps async scheduling
         ("dspark", 1, True, True),  # no DCP: the check does not run

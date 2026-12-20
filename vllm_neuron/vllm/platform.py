@@ -2885,7 +2885,8 @@ class NeuronPlatform(Platform):
         from vllm_neuron.nn.rejection_sampler import fit_synthetic_rates
 
         models = dict(get_models())
-        archs = getattr(vllm_config.model_config, "architectures", None) or []
+        model_config = getattr(vllm_config, "model_config", None)
+        archs = getattr(model_config, "architectures", None) or []
         if not any(
             getattr(models.get(arch), "supports_synthetic_acceptance", False)
             for arch in archs
@@ -2925,7 +2926,8 @@ class NeuronPlatform(Platform):
         from vllm_neuron.model.registry import get_models
 
         models = dict(get_models())
-        archs = getattr(vllm_config.model_config, "architectures", None) or []
+        model_config = getattr(vllm_config, "model_config", None)
+        archs = getattr(model_config, "architectures", None) or []
         return any(
             getattr(models.get(arch), "supports_dcp_row_verify", False)
             for arch in archs
@@ -2933,25 +2935,23 @@ class NeuronPlatform(Platform):
 
     @classmethod
     def _dcp_spec_sync_scheduling(cls, vllm_config) -> None:
-        """Speculation with DCP runs with synchronous scheduling.
+        """Disable async scheduling under DCP only for spec methods without DCP async support.
 
-        Async scheduling corrects positions and slot mappings on device for the
-        previous step's rejected drafts (NF.correct_spec_decode_positions_and_
-        slot_mapping). That correction knows neither DCP block ownership nor
-        the trimmed sliding-window tables, so DSpark with DCP runs synchronous.
-        vLLM turns async scheduling on by default for DSpark before this runs.
-        check_and_update_config calls this before it decides whether structured
-        outputs must be rejected under async scheduling.
+        DSpark on models with ``supports_dcp_row_verify`` runs with async scheduling
+        because ``NF.correct_spec_decode_positions_and_slot_mapping`` handles DCP
+        block ownership, SWA trimmed tables, and ``VLLM_NEURON_DSPARK_ROWS``.
+        Other speculative methods under DCP still fall back to synchronous scheduling.
         """
         dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         if (
             dcp_size > 1
             and vllm_config.speculative_config is not None
             and vllm_config.scheduler_config.async_scheduling
+            and not cls._dcp_spec_allowed(vllm_config)
         ):
             logger.warning(
-                "DSpark with decode_context_parallel_size=%d runs with synchronous "
-                "scheduling: the async draft correction does not handle DCP. "
+                "Speculative decoding with decode_context_parallel_size=%d runs with synchronous "
+                "scheduling: async draft correction is only supported for DSpark with DCP row verify. "
                 "Turning async scheduling off.",
                 dcp_size,
             )
@@ -2985,12 +2985,14 @@ class NeuronPlatform(Platform):
                     'in "async" mode needs async scheduling. Drop --no-async-scheduling, '
                     'or set "xfer_mode" to "sync" in kv_connector_extra_config'
                 )
-            if getattr(vllm_config, "speculative_config", None) is not None:
+            spec_cfg = getattr(vllm_config, "speculative_config", None)
+            spec_method = getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+            if spec_cfg is not None and spec_method != "dspark":
                 raise ValueError(
                     f"CPU KV offloading with DCP (decode_context_parallel_size={dcp_size}) "
-                    'in "async" mode does not support speculative decoding. Set '
-                    '"xfer_mode" to "sync" in kv_connector_extra_config, or disable '
-                    "speculative decoding"
+                    'in "async" mode only supports DSpark speculative decoding (whose draft '
+                    'graph does not access paged KV). Set "xfer_mode" to "sync" in '
+                    "kv_connector_extra_config, or disable speculative decoding"
                 )
         if extra.get("blocks_per_chunk") not in (None, 1) or "block_size" in extra:
             raise ValueError(

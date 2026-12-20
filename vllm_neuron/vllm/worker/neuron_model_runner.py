@@ -2739,14 +2739,44 @@ class NeuronModelRunner(
             prev_sampled = self._remap_prev_sampled_by_req_id(
                 prev_future, num_reqs_padded
             )
-            # When the previous future has shape [bs, num_spec+1], the previous
-            # step was a spec step with a full num_spec_tokens bucket. Use
-            # num_spec directly: it's always the scheduled draft count for
-            # that step (we never mid-trim draft counts — NeuronAsyncScheduler
-            # clears spec_token_ids entirely near max_model_len instead).
-            prev_num_draft_tokens_tensor = torch.full(
-                (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
+            prev_drafts_list = self.async_execution_buffer.get(
+                "prev_num_draft_tokens_list"
             )
+            prev_req_ids_ordered = self.async_execution_buffer.get(
+                "prev_req_ids_ordered"
+            )
+            if prev_drafts_list is not None and prev_req_ids_ordered is not None:
+                # Remap per-request previous draft counts alongside prev_sampled so
+                # variable-draft verify steps (VLLM_NEURON_DSPARK_ROWS, including d_i=0)
+                # compute exact num_rejected = (1 + prev_d_i) - valid_count per request.
+                curr_req_ids = list(
+                    self.input_batch.req_ids[: self.input_batch.num_reqs]
+                )
+                prev_id_to_idx = {
+                    req_id: i for i, req_id in enumerate(prev_req_ids_ordered)
+                }
+                remapped_drafts: list[int] = []
+                for req_id in curr_req_ids:
+                    old_idx = prev_id_to_idx.get(req_id)
+                    if old_idx is None or old_idx >= len(prev_drafts_list):
+                        # Newly added request got an all-valid dummy row in prev_sampled:
+                        # pair with num_spec so num_rejected = 1 + num_spec - (num_spec + 1) = 0.
+                        remapped_drafts.append(num_spec)
+                    else:
+                        remapped_drafts.append(int(prev_drafts_list[old_idx]))
+                for pad_idx in range(self.input_batch.num_reqs, num_reqs_padded):
+                    if pad_idx < len(prev_drafts_list) and pad_idx < prev_future.shape[0]:
+                        remapped_drafts.append(int(prev_drafts_list[pad_idx]))
+                    else:
+                        remapped_drafts.append(num_spec)
+                prev_num_draft_tokens_tensor = torch.tensor(
+                    remapped_drafts, dtype=torch.int32, device=device
+                )
+            else:
+                # Uniform-K spec step: every request had num_spec scheduled drafts.
+                prev_num_draft_tokens_tensor = torch.full(
+                    (num_reqs_padded,), num_spec, dtype=torch.int32, device=device
+                )
         else:
             # First decode step after prefill, or shape mismatch. Pass an
             # all-zero (= all-valid) dummy so valid_count == num_spec + 1.
@@ -2771,9 +2801,9 @@ class NeuronModelRunner(
         num_total_tokens: int,
         num_reqs_padded: int | None = None,
         device: torch.device | None = None,
+        include_row_draft_gather: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Build the three ``prev_*`` kwargs the decorator's prologue
-        consumes.
+        """Build the ``prev_*`` kwargs the decorator's prologue consumes.
 
         Returns a dict that is *always* populated when the model is
         decorated with ``@async_speculative_decoding``. Real previous-step
@@ -2794,6 +2824,12 @@ class NeuronModelRunner(
             num_reqs_padded: Padded decode batch size. Required when
                 ``spec_decode_metadata`` is ``None`` (prefill / non-spec
                 decode warmup); ignored otherwise.
+            include_row_draft_gather: When True and ``spec_decode_metadata``
+                carries a ``rows_layout`` (``VLLM_NEURON_DSPARK_ROWS``), also
+                include ``async_draft_source``, ``row_draft_src``, and
+                ``use_async_draft_source`` so the target NEFF gathers variable
+                per-request drafts directly from the previous draft NEFF's
+                ``[bs, 1+K]`` device future.
         """
         if device is None:
             device = self.device
@@ -2805,17 +2841,50 @@ class NeuronModelRunner(
             )
         )
         bs = prev_num_draft.shape[0]
-        tokens_per_req = max(num_total_tokens // bs, 1)
-        req_indices_per_token = (
-            torch.arange(bs, dtype=torch.int64)
-            .repeat_interleave(tokens_per_req)
-            .to(device)
+        rows_layout = (
+            getattr(spec_decode_metadata, "rows_layout", None)
+            if spec_decode_metadata is not None
+            else None
         )
-        return {
+        if rows_layout is not None:
+            req_indices_per_token = torch.from_numpy(
+                rows_layout.row_req.astype(np.int64)
+            ).to(device)
+        else:
+            tokens_per_req = max(num_total_tokens // bs, 1)
+            req_indices_per_token = (
+                torch.arange(bs, dtype=torch.int64)
+                .repeat_interleave(tokens_per_req)
+                .to(device)
+            )
+        out: dict[str, torch.Tensor] = {
             "prev_sampled_token_ids": prev_sampled,
             "prev_num_draft_tokens": prev_num_draft,
             "req_indices_per_token": req_indices_per_token,
         }
+        if include_row_draft_gather and rows_layout is not None:
+            num_spec = self.speculative_config.num_speculative_tokens
+            draft_future = self.async_execution_buffer.get("futures_draft_token_ids")
+            use_async = (
+                bool(getattr(self, "_rows_use_async_draft_source", False))
+                and isinstance(draft_future, torch.Tensor)
+                and draft_future.ndim == 2
+                and draft_future.shape == (bs, 1 + num_spec)
+            )
+            if use_async:
+                async_draft_source = _reinterpret_uint32_as_int32(
+                    draft_future, torch.int32
+                )
+            else:
+                async_draft_source = torch.zeros(
+                    bs, 1 + num_spec, dtype=torch.int32, device=device
+                )
+            out["async_draft_source"] = async_draft_source
+            out["row_draft_src"] = self._rows_draft_src_tensor(rows_layout, device)
+            out["use_async_draft_source"] = torch.tensor(
+                use_async, dtype=torch.bool, device=device
+            )
+        return out
 
     def _model_is_async_spec_decoded(self) -> bool:
         """Whether the model uses the ``@async_speculative_decoding``
@@ -6290,12 +6359,26 @@ class NeuronModelRunner(
                 )
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
+            group_cp, group_cp_rank = self._group_cp(spec)
+            if group_cp > 1:
+                attn_metadata_i["cp_world_size"] = group_cp
+                attn_metadata_i["cp_rank"] = self._cached_constant_tensor(
+                    ("dcp_rank", kv_cache_group_id, str(self.device)),
+                    lambda r=group_cp_rank: torch.tensor(
+                        [r], dtype=torch.int32, device=self.device
+                    ),
+                )
             row_req = self._rows_row_req_for(
                 total_num_scheduled_tokens, self.device, group_id=kv_cache_group_id
             )
             if row_req is not None:
                 # VLLM_NEURON_DSPARK_ROWS: the request slot of each row of the step
                 attn_metadata_i["verify_row_req"] = row_req
+                valid_mask = self._rows_valid_mask_for(
+                    total_num_scheduled_tokens, self.device, group_id=kv_cache_group_id
+                )
+                if valid_mask is not None:
+                    attn_metadata_i["verify_row_valid_mask"] = valid_mask
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -6497,8 +6580,18 @@ class NeuronModelRunner(
                 ).to(device)
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
+            group_cp, group_cp_rank = self._group_cp(kv_cache_group_spec.kv_cache_spec)
+            if group_cp > 1:
+                attn_metadata_i["cp_world_size"] = group_cp
+                attn_metadata_i["cp_rank"] = self._cached_constant_tensor(
+                    ("dcp_rank", kv_cache_group_id, str(device)),
+                    lambda r=group_cp_rank: torch.tensor(
+                        [r], dtype=torch.int32, device=device
+                    ),
+                )
             if rows_layout is not None:
                 attn_metadata_i["verify_row_req"] = self._rows_row_req_tensor(rows_layout, device)
+                attn_metadata_i["verify_row_valid_mask"] = self._rows_valid_mask_tensor(rows_layout, device)
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -7000,6 +7093,7 @@ class NeuronModelRunner(
                     num_total_tokens=num_tokens,
                     num_reqs_padded=batch_size,
                     device=device,
+                    include_row_draft_gather=True,
                 )
             )
         if rotary_position_ids is not None:
@@ -8046,7 +8140,11 @@ class NeuronModelRunner(
                 self._async_steps += 1
             else:
                 input_ids = self._maybe_swap_async_input_ids(input_ids)
-            swap_declined = (not reorder_usable) and input_ids is original_input_ids
+            swap_declined = (
+                not reorder_usable
+                and not getattr(self, "_rows_use_async_draft_source", False)
+                and input_ids is original_input_ids
+            )
             if swap_declined and not (
                 self.supports_mm_inputs and not self._is_decode()
             ):
@@ -8109,7 +8207,11 @@ class NeuronModelRunner(
                 spec_decode_metadata,
             )
 
-            if spec_decode_metadata is not None and not self._batch_composition_changed:
+            if (
+                spec_decode_metadata is not None
+                and not self._batch_composition_changed
+                and getattr(spec_decode_metadata, "rows_layout", None) is None
+            ):
                 drafts_only_future = self.async_execution_buffer.get(
                     "futures_drafts_only"
                 )
@@ -8512,7 +8614,11 @@ class NeuronModelRunner(
                     max_position,
                     envs.VLLM_NEURON_SPEC_MAX_CONTEXT,
                 )
-            skip_propose = over_ctx or max_position >= spec_decode_limit or (
+            early_dspark_prefill = (
+                spec_decode_metadata is None
+                and self._dspark_early_partial_prefill(scheduler_output)
+            )
+            skip_propose = over_ctx or max_position >= spec_decode_limit or early_dspark_prefill or (
                 spec_decode_metadata is None
                 and input_ids.shape[0]
                 <= get_decode_padded_batch_size(
@@ -8559,6 +8665,7 @@ class NeuronModelRunner(
                     is_decode_server
                     and spec_decode_metadata is None
                     and max_position < spec_decode_limit
+                    and not early_dspark_prefill
                 ):
                     # Bootstrap spec decode: inject placeholder drafts so
                     # the scheduler schedules spec decode on the next step.
@@ -8627,6 +8734,11 @@ class NeuronModelRunner(
                 sampler_output.sampled_token_ids = sids[:real_num_reqs]
 
         # Generate output
+        self._last_step_num_draft_tokens = (
+            list(spec_decode_metadata.num_draft_tokens)
+            if spec_decode_metadata is not None
+            else None
+        )
         with record_function_or_nullcontext("neuron_model_runner: postprocess"):
             output = self._generate_model_runner_output(
                 sampler_output,
@@ -8851,6 +8963,7 @@ class NeuronModelRunner(
             Either the original ``input_ids`` (sync fallback) or a device
             tensor from the previous step's NEFF output future.
         """
+        self._rows_use_async_draft_source = False
         # spec→non-spec transition: use the device-side bonus tensor
         # extracted from prev_future[:, 0] as this step's input_ids.
         # Scheduler's num_computed_tokens_cpu is one-step stale (doesn't
@@ -8882,6 +8995,21 @@ class NeuronModelRunner(
 
         future = self.async_execution_buffer["futures_sampled_token_ids"]
         draft_future = self.async_execution_buffer.get("futures_draft_token_ids")
+
+        # VLLM_NEURON_DSPARK_ROWS under async scheduling: the verify step has variable
+        # drafts per request packed into [graph_rows], while draft_future is [bs, 1+K].
+        # Signal _build_async_spec_kwargs to pass draft_future into the target NEFF's
+        # @async_speculative_decoding prologue, which gathers [graph_rows] on device.
+        rows_layout = getattr(self, "_rows_step", None)
+        if (
+            rows_layout is not None
+            and isinstance(draft_future, torch.Tensor)
+            and draft_future.ndim == 2
+            and draft_future.shape == (rows_layout.padded_reqs, 1 + self._rows_k())
+        ):
+            self._rows_use_async_draft_source = True
+            self._async_steps += 1
+            return input_ids
 
         assembled = self._try_assemble_spec_input_ids(input_ids, draft_future)
         if assembled is not None:
@@ -9770,6 +9898,7 @@ class NeuronModelRunner(
                 spec_decode_metadata,
                 num_total_tokens=input_ids.shape[0],
                 num_reqs_padded=num_reqs_padded,
+                include_row_draft_gather=True,
             )
             model_kwargs.update(async_spec_kwargs)
 
@@ -10002,6 +10131,10 @@ class NeuronModelRunner(
             # non-spec decode NEFF (typical first decode after KV load).
             return True
         # Mixed batch: at least one scheduled request has zero drafts.
+        # Under VLLM_NEURON_DSPARK_ROWS, sharing a fixed verify row budget intentionally leaves
+        # some requests at 0 drafts in the same verify step; do not strip those steps to non-spec.
+        if self._rows_graphs_cfg():
+            return False
         assert self.input_batch is not None, (
             "_local_step_forces_nonspec requires an initialized input_batch; "
             "call only after _update_states/load_model"
@@ -10893,6 +11026,9 @@ class NeuronModelRunner(
             self.async_execution_buffer["futures_sampled_token_ids"] = (
                 sampler_output.sampled_token_ids
             )
+            self.async_execution_buffer["prev_num_draft_tokens_list"] = getattr(
+                self, "_last_step_num_draft_tokens", None
+            )
             self._cache_async_spec_transition_drafts(req_ids_output_copy)
             # Store draft token future for cross-step device swap in spec mode.
             # None when no spec decode (prefill step, skip_propose fired, etc.)
@@ -10981,6 +11117,46 @@ class NeuronModelRunner(
         )
 
         return model_runner_output
+
+    def _dspark_early_partial_prefill(
+        self,
+        scheduler_output: "SchedulerOutput | None",
+    ) -> bool:
+        """True when every scheduled request is an early partial-prefill chunk beyond DSpark's ring window.
+
+        A chunk whose tokens all sit at positions ``< num_prompt_tokens - ring_len`` will be
+        completely overwritten in the circular ring buffer by the final ``ring_len`` prompt tokens
+        before decode begins, and its drafted tokens are discarded because the chunk is not final.
+        Skipping ``draft_pre`` on such chunks is bit-exact and avoids ~25 ms/chunk of wasted work.
+        """
+        if (
+            scheduler_output is None
+            or not isinstance(self.drafter, DSparkProposer)
+            or getattr(self, "_group_spec_enabled", False)
+            or self.input_batch is None
+            or self.input_batch.num_reqs == 0
+        ):
+            return False
+        drafter_model = getattr(self.drafter, "model", None)
+        backbone = getattr(drafter_model, "model", None)
+        ring_len = int(getattr(backbone, "ring_len", 0) or getattr(self.drafter, "window", 0) or 0)
+        if ring_len <= 0:
+            return False
+        num_reqs = self.input_batch.num_reqs
+        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        for req_id in self.input_batch.req_ids[:num_reqs]:
+            req_state = self.requests.get(req_id)
+            req_index = self.input_batch.req_id_to_index.get(req_id)
+            if req_state is None or req_index is None:
+                return False
+            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_index])
+            num_scheduled = int(num_scheduled_tokens.get(req_id, 0))
+            num_prompt = int(req_state.num_prompt_tokens)
+            num_tokens = int(getattr(req_state, "num_tokens", num_prompt))
+            chunk_end = num_computed + num_scheduled
+            if chunk_end >= num_tokens or chunk_end > num_prompt - ring_len:
+                return False
+        return True
 
     def _get_partial_prefill_req_ids(
         self,

@@ -463,7 +463,9 @@ def resolve_xfer_mode(vllm_config, extra_config: dict) -> tuple[str, str]:
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     if not getattr(scheduler_config, "async_scheduling", False):
         reasons.append("async scheduling is off")
-    if getattr(vllm_config, "speculative_config", None) is not None:
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    spec_method = getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+    if spec_cfg is not None and spec_method != "dspark":
         reasons.append("speculative decoding is on")
     parallel_config = getattr(vllm_config, "parallel_config", None)
     pp_size = getattr(parallel_config, "pipeline_parallel_size", 1) or 1
@@ -3593,10 +3595,14 @@ class NeuronOffloadingConnectorWorker(OffloadingConnectorWorker):
                 "xfer_mode=async needs async scheduling. Set xfer_mode to auto or "
                 "sync in kv_connector_extra_config, or drop --no-async-scheduling"
             )
-        if self._nrta and self._speculative:
-            # A readback proves the target graph done, not the draft graph after it.
+        spec_cfg = getattr(self.vllm_config, "speculative_config", None)
+        spec_method = getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+        if self._nrta and self._speculative and spec_method != "dspark":
+            # A readback proves the target graph done, not a paged-KV draft graph after it.
+            # DSpark keeps its draft KV in a private ring outside the paged KV cache, so the
+            # target readback proves every paged-KV write complete.
             raise ValueError(
-                "xfer_mode=async does not support speculative decoding. Set "
+                "xfer_mode=async does not support non-DSpark speculative decoding. Set "
                 "xfer_mode to auto or sync in kv_connector_extra_config"
             )
         if self._nrta and self.spec.config.parallel.world_size > 1:

@@ -92,13 +92,6 @@ def test_nixl_and_no_connector_are_unchanged():
             id="async-without-async-scheduling",
         ),
         pytest.param(
-            make_config(
-                extra={"xfer_mode": "async"}, speculative=SimpleNamespace(method="dspark")
-            ),
-            "in .async. mode does not support speculative decoding",
-            id="async-with-dspark",
-        ),
-        pytest.param(
             make_config(extra={"blocks_per_chunk": 2}),
             "one KV block per chunk",
             id="blocks-per-chunk",
@@ -151,7 +144,7 @@ def test_nixl_and_no_connector_are_unchanged():
             make_config(
                 extra={"xfer_mode": "async"}, speculative=SimpleNamespace(method="eagle3")
             ),
-            "in .async. mode does not support speculative decoding",
+            "in .async. mode only supports DSpark speculative decoding",
             id="async-with-eagle3",
         ),
     ],
@@ -283,7 +276,7 @@ def test_the_offloading_message_names_the_method_and_the_fix(method):
     assert "remove the CPU offloading connector" in text and "disable speculative" in text
 
 
-def test_dspark_with_the_host_tier_takes_the_sync_mode_and_refuses_async(monkeypatch):
+def test_dspark_with_the_host_tier_accepts_sync_and_async(monkeypatch):
     monkeypatch.setattr(NeuronPlatform, "_dcp_spec_allowed", classmethod(lambda cls, cfg: True))
     spec = SimpleNamespace(method="dspark")
     for extra in ({}, {"xfer_mode": "auto"}, {"xfer_mode": "sync"}, {"xfer_mode": "sync", "batched_copy": True}):
@@ -291,9 +284,14 @@ def test_dspark_with_the_host_tier_takes_the_sync_mode_and_refuses_async(monkeyp
         config.scheduler_config.async_scheduling = False
         validate(config)
         assert resolve_xfer_mode(config, extra)[0] == "sync"
-    config = make_config(extra={"xfer_mode": "async"}, speculative=spec)
-    with pytest.raises(ValueError, match="in .async. mode does not support speculative decoding"):
-        validate(config)
+    # DSpark does not access paged KV in its draft graph, so async xfer_mode is allowed with async scheduling.
+    config = make_config(extra={"xfer_mode": "async"}, speculative=spec, async_scheduling=True)
+    validate(config)
+    assert resolve_xfer_mode(config, {"xfer_mode": "async"}) == ("async", "requested")
+    # Async xfer_mode still requires async scheduling.
+    config_sync = make_config(extra={"xfer_mode": "async"}, speculative=spec, async_scheduling=False)
+    with pytest.raises(ValueError, match="in .async. mode needs async scheduling"):
+        validate(config_sync)
 
 
 def test_the_host_tier_without_the_dspark_gate_still_refuses_dspark_under_dcp():

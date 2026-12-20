@@ -308,7 +308,6 @@ def test_the_platform_keeps_k_whatever_max_num_seqs_when_rows_are_on(monkeypatch
 @pytest.mark.parametrize(
     "kwargs, env, match",
     [
-        (dict(async_scheduling=True), {}, "synchronous"),
         (dict(dp=2), {}, "data parallelism"),
         (dict(method="eagle3"), {}, "method dspark"),
         ({}, {"VLLM_NEURON_DSPARK_K_TABLE": "default"}, "replaces VLLM_NEURON_DSPARK_K_TABLE"),

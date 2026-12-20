@@ -87,8 +87,49 @@ def async_speculative_decoding(cls: type) -> type:
         prev_sampled_token_ids=None,
         prev_num_draft_tokens=None,
         req_indices_per_token=None,
+        async_draft_source=None,
+        row_draft_src=None,
+        use_async_draft_source=None,
         **kwargs,
     ):
+        # Optional on-device draft gather for variable-draft verify graphs
+        # (VLLM_NEURON_DSPARK_ROWS under async scheduling): gathers each row's
+        # anchor/draft token from the previous draft NEFF's [bs, 1+K] future
+        # inside the compiled target boundary without a CPU sync or eager op.
+        if (
+            async_draft_source is not None
+            and row_draft_src is not None
+            and use_async_draft_source is not None
+        ):
+            gathered_ids = async_draft_source.reshape(-1)[row_draft_src]
+            if "input_ids" in kwargs and kwargs["input_ids"] is not None:
+                cur_ids = kwargs["input_ids"]
+                new_ids = torch.where(
+                    use_async_draft_source, gathered_ids.to(cur_ids.dtype), cur_ids
+                )
+                kwargs = dict(kwargs)
+                kwargs["input_ids"] = new_ids
+            elif args:
+                cur_ids = args[0]
+                new_ids = torch.where(
+                    use_async_draft_source, gathered_ids.to(cur_ids.dtype), cur_ids
+                )
+                args = (new_ids, *args[1:])
+            else:
+                new_ids = None
+            if new_ids is not None and spec_decode_metadata is not None:
+                draft_pos = (spec_decode_metadata.target_logits_indices + 1).clamp(
+                    max=new_ids.shape[0] - 1
+                )
+                gathered_drafts = new_ids[draft_pos].to(
+                    spec_decode_metadata.draft_token_ids.dtype
+                )
+                spec_decode_metadata.draft_token_ids = torch.where(
+                    use_async_draft_source,
+                    gathered_drafts,
+                    spec_decode_metadata.draft_token_ids,
+                )
+
         # Prologue: on-device num_computed_tokens correction. Only runs
         # when the runner injected the prev-step kwargs (async decode
         # path). Each branch traces a separate graph by shape; warmup

@@ -168,6 +168,36 @@ class DSparkRowsRunnerMixin:
             tensor = store[key] = self._rows_row_req_tensor(layout, device)
         return tensor
 
+    def _rows_valid_mask_tensor(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
+        """Boolean mask ``[graph_rows]``: True for live rows ``[0 : live_rows]``, False for padding rows."""
+        mask = np.zeros(layout.graph_rows, dtype=np.bool_)
+        mask[: layout.live_rows] = True
+        return torch.from_numpy(mask).to(device)
+
+    def _rows_valid_mask_for(
+        self, total_tokens: int, device, group_id: int | None = None
+    ) -> torch.Tensor | None:
+        """Per-group boolean live-row mask for async slot_mapping correction (one tensor per KV group)."""
+        layout = self._rows_step
+        if layout is None or layout.graph_rows != total_tokens:
+            return None
+        if group_id is None or not envs.VLLM_NEURON_SPEC_PREP_CACHE:
+            return self._rows_valid_mask_tensor(layout, device)
+        store = getattr(self, "_row_valid_mask_cache", None)
+        if store is None:
+            store = self._row_valid_mask_cache = {}
+        key = (group_id, str(device), layout.graph_rows, layout.live_rows)
+        tensor = store.get(key)
+        if tensor is None:
+            if len(store) >= _ROW_REQ_CACHE_LIMIT:
+                store.clear()
+            tensor = store[key] = self._rows_valid_mask_tensor(layout, device)
+        return tensor
+
+    def _rows_draft_src_tensor(self, layout: dspark_rows.RowLayout, device) -> torch.Tensor:
+        """Flat gather index ``[graph_rows]`` int64 into ``[padded_reqs, 1 + K]`` async draft future."""
+        return torch.from_numpy(layout.draft_source_indices(self._rows_k())).to(device)
+
     def _rows_replicate_params(
         self, per_seq_params: torch.Tensor, spec_decode_metadata: SpecDecodeMetadata
     ) -> torch.Tensor | None:
