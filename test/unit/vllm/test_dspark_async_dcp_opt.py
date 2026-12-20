@@ -437,3 +437,33 @@ def test_prefill_transition_draft_cache_materializes_cpu():
     assert NeuronModelRunner._is_decode_shaped(
         {"l0": {"max_query_len": 8, "decode_token_threshold": 8}}
     )
+
+
+def test_valid_sampled_token_count_uses_prev_num_draft_tokens_list():
+    """Variable-draft row steps must return 1 + prev_d_i so _update_states is a true no-op."""
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
+    r = NeuronModelRunner.__new__(NeuronModelRunner)
+    r.speculative_config = SimpleNamespace(num_speculative_tokens=7)
+    r.max_num_reqs = 24
+    r.async_execution_buffer = {}
+
+    # Without previous step draft counts (first step), fall back to 1 + K.
+    assert r._get_valid_sampled_token_count() == [8] * 24
+
+    # Variable drafts (e.g. b24 on rows=64: 16x2 + 8x1, or mixed with 0).
+    prev_drafts = [2] * 16 + [1] * 6 + [0, 0]
+    r.async_execution_buffer["prev_num_draft_tokens_list"] = prev_drafts
+    counts = r._get_valid_sampled_token_count()
+    assert len(counts) == 24
+    for prev_d, valid_cnt in zip(prev_drafts, counts):
+        num_accepted = valid_cnt - 1
+        num_rejected = prev_d - num_accepted
+        assert num_rejected == 0
+
+    # Shorter previous batch pads tail slots up to max_num_reqs with 1 + K.
+    r.async_execution_buffer["prev_num_draft_tokens_list"] = [3, 2, 1, 0]
+    counts_short = r._get_valid_sampled_token_count()
+    assert counts_short[:4] == [4, 3, 2, 1]
+    assert counts_short[4:] == [8] * 20
+    assert len(counts_short) == 24
