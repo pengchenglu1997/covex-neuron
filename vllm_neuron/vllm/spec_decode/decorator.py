@@ -32,6 +32,7 @@ from __future__ import annotations
 import functools
 
 import torch
+from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 
 from vllm_neuron import functional as NF
 
@@ -129,10 +130,12 @@ def async_speculative_decoding(cls: type) -> type:
                     gathered_drafts,
                     spec_decode_metadata.draft_token_ids,
                 )
-                # Construct a fresh metadata instance instead of mutating the caller's
-                # dataclass in place, so torch.compile does not emit an extra side-effect
-                # graph output for the mutated attribute.
-                new_md = type(spec_decode_metadata)(
+                # Construct a fresh SpecDecodeMetadata instance instead of mutating
+                # the caller's dataclass in place (which would emit an extra
+                # side-effect graph output) and avoid type(spec_decode_metadata)(...)
+                # (which emits an unserializable local CLASS_MATCH guard under
+                # torch._dynamo.config.caching_precompile=True).
+                new_md = SpecDecodeMetadata(
                     draft_token_ids=new_draft_ids,
                     num_draft_tokens=spec_decode_metadata.num_draft_tokens,
                     cu_num_draft_tokens=spec_decode_metadata.cu_num_draft_tokens,
