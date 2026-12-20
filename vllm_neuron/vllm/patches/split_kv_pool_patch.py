@@ -235,10 +235,12 @@ def split_pool_connector_problem(vllm_config: "VllmConfig") -> str | None:
 
     extra = kv_config.kv_connector_extra_config or {}
     if _requested_xfer_mode(extra) == "async":
-        if getattr(vllm_config, "speculative_config", None) is not None:
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        spec_method = getattr(spec_cfg, "method", None) if spec_cfg is not None else None
+        if spec_cfg is not None and spec_method != "dspark":
             return (
-                'with CPU KV offloading and speculative decoding supports the sync copy '
-                'mode only: set "xfer_mode" to "sync" in kv_connector_extra_config.'
+                'with CPU KV offloading and non-DSpark speculative decoding supports the '
+                'sync copy mode only: set "xfer_mode" to "sync" in kv_connector_extra_config.'
             )
         if os.environ.get("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "1") == "0":
             return (

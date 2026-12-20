@@ -571,6 +571,10 @@ def test_async_is_refused_with_speculative_or_whole_pool_kv_write(geometry, monk
     config = cfg(geometry, xfer_mode="async")
     config.speculative_config = object()
     assert "sync copy mode" in sp.split_pool_connector_problem(config)
+    from types import SimpleNamespace
+
+    config.speculative_config = SimpleNamespace(method="dspark")
+    assert sp.split_pool_connector_problem(config) is None
     config = cfg(geometry, xfer_mode="async")
     monkeypatch.setenv("VLLM_NEURON_ERGO_KV_WRITE_KERNEL", "0")
     assert "in-place KV writes" in sp.split_pool_connector_problem(config)
